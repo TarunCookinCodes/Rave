@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="vendor/rave-logo.png" width="104" alt="Rave logo">
+  <img src="vender/rave-logo.png" width="104" alt="Rave logo">
 </p>
 
 <p align="center">
