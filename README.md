@@ -4,8 +4,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="vendor/rave-wordmark.png">
-    <source media="(prefers-color-scheme: light)" srcset="vendor/rave-wordmark-black.png">
+    <source media="(prefers-color-scheme: dark)" srcset="vender/rave-wordmark.png">
+    <source media="(prefers-color-scheme: light)" srcset="vender/rave-wordmark-black.png">
     <img src="vendor/rave-wordmark.png" width="320" alt="Rave">
   </picture>
 </p>
