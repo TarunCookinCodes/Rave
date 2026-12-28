@@ -6,7 +6,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="vender/rave-wordmark.png">
     <source media="(prefers-color-scheme: light)" srcset="vender/rave-wordmark-black.png">
-    <img src="vendor/rave-wordmark.png" width="320" alt="Rave">
+    <img src="vendor/rave-wordmark.png" width="80" alt="Rave">
   </picture>
 </p>
 
