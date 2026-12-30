@@ -23,7 +23,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/built%20with-Rust-DEA584?style=for-the-badge&logo=rust&logoColor=white" alt="Built with Rust">
   <img src="https://img.shields.io/badge/render%20engine-WebView2-0078D4?style=for-the-badge&logo=microsoftedge&logoColor=white" alt="Render engine: WebView2">
-  <a href="#download"><img src="https://img.shields.io/badge/download-5.5%20MB-brightgreen?style=for-the-badge&logo=windows&logoColor=white" alt="Download size: 5.5 MB"></a>
+  <a href="#download"><img src="https://img.shields.io/badge/download-1.9%20MB-brightgreen?style=for-the-badge&logo=windows&logoColor=white" alt="Download size: 1.9 MB"></a>
 </p>
 
 ---
@@ -33,7 +33,7 @@
 Rave is a small browser with the layout you already know: tabs on top, a clean address bar,
 a bookmarks bar, and a New Tab page with shortcuts. It looks like Brave on purpose. Under the
 hood it is a Rust shell around the WebView2 runtime from Microsoft, so the whole browser is
-one 5.5 MB executable instead of a 150 MB Chromium bundle.
+one 1.9 MB executable instead of a 150 MB Chromium bundle.
 
 It is made for people who want a fast, light browser that blocks ads and trackers, does not
 need an account, and can bring their Brave bookmarks, history, passwords, and extensions along
@@ -41,14 +41,15 @@ in one click.
 
 ## Highlights
 
-- **Tiny and fast.** One 5.5 MB exe and the WebView2 runtime that is already on your PC.
+- **Tiny and fast.** One 1.9 MB exe and the WebView2 runtime that is already on your PC.
 - **Private by default.** Rave Shields block ads and trackers with Brave's `adblock-rust`
   engine using EasyList and EasyPrivacy filters, and clean tracking parameters from links.
 - **Bring your Brave data.** Import bookmarks, history, saved logins, cookies, search
   engines, and extensions from Brave. Brave is only read, never changed.
 - **Easy on RAM.** Memory Saver puts inactive tabs to sleep and frees their memory.
-- **Full screen that keeps the controls.** Press F11 and the tabs and address bar stay at the
-  top, above the page and above full-screen video.
+- **Clean full screen.** Press F11 and the page fills the whole screen with no browser UI.
+  A short hint shows for 3 seconds, Esc exits full screen, and F11 again brings the tabs
+  and address bar back.
 - **Saved logins that stay on your PC.** Passwords sit in a Windows DPAPI vault, not in the
   cloud.
 - **No sync, no account.** All data stays in `%LOCALAPPDATA%\Rave` on this PC.
@@ -97,9 +98,14 @@ From the menu or the setup wizard, Rave copies:
 
 ### Downloads
 
-- Built-in downloads page (`Ctrl+J`) with live progress.
+- Built-in downloads page (`Ctrl+J`) with progress, file path, status, and open, show,
+  remove, and clear actions.
 - Parallel downloads split files into parts with HTTP Range requests, then join them
   (on by default, up to 32 parts, configurable in `rave://flags`).
+- If a server blocks parts, needs a sign-in cookie, or the link expires, Rave retries with
+  one stream and then lets WebView2 download the file the normal browser way.
+- Downloads that were cut off by closing Rave are shown as failed, not stuck on
+  "Downloading".
 
 ### Performance and customization
 
@@ -114,10 +120,10 @@ From the menu or the setup wizard, Rave copies:
 Rave runs on **Windows 10 and Windows 11 (x64)**. It needs the **Microsoft Edge WebView2
 Runtime**, which is already installed on Windows 10 and 11.
 
-1. Download `Rave-0.2.1-windows-x64.zip` from [Releases](../../releases) or from the
+1. Download `Rave-0.2.1-windows-x64.zip` from [Releases](https://github.com/TarunCookinCodes/Rave/releases) or from the
    [`dist/`](dist/) folder.
 2. Unzip it. Keep `Rave.exe` and `WebView2Loader.dll` in the same folder.
-3. Run `Rave.exe`.
+3. Run `Rave.exe`. The exe is packed with UPX, so it is about 1.9 MB on disk.
 
 You can also pass a URL or search text:
 
@@ -127,6 +133,11 @@ Rave.exe best rust tutorials
 ```
 
 ## Build from source
+
+```sh
+git clone https://github.com/TarunCookinCodes/Rave.git
+cd Rave
+```
 
 Requirements:
 
@@ -201,6 +212,7 @@ Environment variables:
 | Downloads | `Ctrl+J` |
 | Show bookmarks bar | `Ctrl+Shift+B` |
 | Full screen | `F11` |
+| Exit full screen | `Esc` or `F11` |
 | Developer tools | `F12` or `Ctrl+Shift+I` |
 
 Mouse back and forward buttons also work on pages.
@@ -214,7 +226,7 @@ Update checks are off by default. Set the feed URL in `src/update.rs` (`UPDATE_F
 or with the `RAVE_UPDATE_URL` environment variable. A GitHub example:
 
 ```text
-https://api.github.com/repos/<your-name>/<your-repo>/releases/latest
+https://api.github.com/repos/TarunCookinCodes/Rave/releases/latest
 ```
 
 When a newer version is found, Settings shows an **Update now** button that opens the
@@ -234,8 +246,10 @@ download.
 ```
 
 - The browser UI in `ui/` is compiled into the exe and shown in a WebView that sits
-  above the page area. This is what keeps the tabs and address bar visible in F11 full
-  screen, with the OS window region clipped around the top bar.
+  above the page area. In F11 full screen this WebView is hidden and the page WebView
+  fills the whole window; a 3 second "Press Esc to exit full screen" hint shows on the
+  page, and Esc exits full screen. Outside full screen the OS window region clips the
+  chrome to the top bar and any open menu.
 - Each web tab is its own WebView2 child view. Hidden tabs use the low memory usage
   level; the visible tab uses normal.
 - Tabs, settings, bookmarks, history, passwords, and the session are stored as JSON files

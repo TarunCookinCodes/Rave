@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rave</title>
+<style>/*__RAVE_CSS__*/</style>
+</head>
+<body data-theme="light">
+<svg width="0" height="0" style="position:absolute;left:-9999px" aria-hidden="true" focusable="false">
+  <defs>
+  </defs>
+  <symbol id="i-logo" viewBox="0 0 64 64">
+    <image href="data:image/png;base64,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" width="64" height="64"/>
+  </symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M14.5 5.5L8 12l6.5 6.5"/></symbol>
+  <symbol id="i-fwd" viewBox="0 0 24 24"><path d="M9.5 5.5L16 12l-6.5 6.5"/></symbol>
+  <symbol id="i-reload" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4.5V9H15"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4.5V9H15"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.2l7 2.5v5.5c0 4.2-2.8 7.5-7 9.6-4.2-2.1-7-5.4-7-9.6V5.7l7-2.5z"/><path d="M8.7 12l2.3 2.3 4.3-4.5"/></symbol>
+  <symbol id="i-shield-off" viewBox="0 0 24 24"><path d="M12 3.2l7 2.5v5.5c0 4.2-2.8 7.5-7 9.6-4.2-2.1-7-5.4-7-9.6V5.7l7-2.5z"/><path d="M9.2 9.4l5.6 5.6"/><path d="M14.8 9.4l-5.6 5.6"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8L12 3.6z"/></symbol>
+  <symbol id="i-star-fill" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 3.4l2.65 5.4 5.95.86-4.3 4.2 1.02 5.94L12 17.07 6.68 19.8 7.7 13.86 3.4 9.66l5.95-.86L12 3.4z"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24"><path d="M3.6 12a8.4 8.4 0 1 0 2.5-6L3.6 8.3"/><path d="M3.6 4.2v4.1h4.1"/><path d="M12 7.9V12l2.9 1.8"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v10.4"/><path d="M7.8 10.4L12 14.6l4.2-4.2"/><path d="M5 19.5h14"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><circle cx="12" cy="5.2" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="18.8" r="1.6" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5.5v13M5.5 12h13"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></symbol>
+  <symbol id="i-min" viewBox="0 0 24 24"><path d="M5.5 12h13"/></symbol>
+  <symbol id="i-max" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.6"/></symbol>
+  <symbol id="i-restore" viewBox="0 0 24 24"><path d="M8.5 8.5V6.8A1.8 1.8 0 0 1 10.3 5h7A1.8 1.8 0 0 1 19 6.8v7a1.8 1.8 0 0 1-1.7 1.8h-1.8"/><rect x="5" y="8.5" width="10.5" height="10.5" rx="1.8"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9.5" rx="2.2"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/><path d="M12 3.5c2.6 2.6 2.6 14 0 17"/><path d="M12 3.5c-2.6 2.6-2.6 14 0 17"/></symbol>
+  <symbol id="i-incog" viewBox="0 0 24 24"><path d="M3.6 10.6c2.8-1.8 5.6-1.9 8.4-.2 2.8-1.7 5.6-1.6 8.4.2 0 3.8-1.9 6.7-4.7 6.7-1.9 0-2.9-1.6-3.7-3-.8 1.4-1.8 3-3.7 3-2.8 0-4.7-2.9-4.7-6.7z"/><circle cx="8.3" cy="12.9" r="1.05" fill="currentColor" stroke="none"/><circle cx="15.7" cy="12.9" r="1.05" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-chev-down" viewBox="0 0 24 24"><path d="M6.5 9.2L12 14.8l5.5-5.6"/></symbol>
+  <symbol id="i-chev-right" viewBox="0 0 24 24"><path d="M9.2 6.5L14.8 12l-5.6 5.5"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.7l4.3 4.3L19 7.4"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.6"/><path d="M20 20l-3.7-3.7"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15.5" r="4"/><path d="M11 12.6L19.5 4M16 7.5l2.8 2.8M13.3 10.2l2 2"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15"/><path d="M9.2 7V5.3A1.3 1.3 0 0 1 10.5 4h3A1.3 1.3 0 0 1 14.8 5.3V7"/><path d="M6.5 7l.9 12.4a.6.6 0 0 0 .6.6h8a.6.6 0 0 0 .6-.6L17.5 7"/><path d="M10.2 11v5M13.8 11v5"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4.5 19.5h3.4L19 8.4a2.2 2.2 0 0 0-3.1-3.1L4.5 16.1v3.4z"/><path d="M14.4 7l2.9 2.9"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5.5 15.5V6.8A2.3 2.3 0 0 1 7.8 4.5H16"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7.2A2.2 2.2 0 0 1 5.7 5h3.6l2 2.4h7A2.2 2.2 0 0 1 20.5 9.6v7.2a2.2 2.2 0 0 1-2.2 2.2H5.7a2.2 2.2 0 0 1-2.2-2.2V7.2z"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 5h5v5"/><path d="M19 5l-8 8"/><path d="M10.5 6H6.8A2.3 2.3 0 0 0 4.5 8.3v8.9a2.3 2.3 0 0 0 2.3 2.3h8.9a2.3 2.3 0 0 0 2.3-2.3V13.5"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6"/><path d="M12 11v5.2"/><circle cx="12" cy="7.9" r="1" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-warning" viewBox="0 0 24 24"><path d="M12 4.2l8.6 15.2H3.4L12 4.2z"/><path d="M12 9.6v4.6"/><circle cx="12" cy="16.9" r="1" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.6 12S6.2 5.6 12 5.6 21.4 12 21.4 12 17.8 18.4 12 18.4 2.6 12 2.6 12z"/><circle cx="12" cy="12" r="2.8"/></symbol>
+  <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M4 4l16 16"/><path d="M9.9 5.9A9.6 9.6 0 0 1 12 5.6c5.8 0 9.4 6.4 9.4 6.4a16.6 16.6 0 0 1-3.2 4"/><path d="M6.2 7.2A16.7 16.7 0 0 0 2.6 12S6.2 18.4 12 18.4c1.3 0 2.5-.3 3.6-.8"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.1"/><path d="M12 3v2.4M12 18.6V21M3 12h2.4M18.6 12H21M5.6 5.6l1.7 1.7M16.7 16.7l1.7 1.7M18.4 5.6l-1.7 1.7M7.3 16.7l-1.7 1.7"/></symbol>
+  <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M6.5 4.5h11V20l-5.5-3.7L6.5 20V4.5z"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M4 11l8-7 8 7"/><path d="M6.2 9.5V19a1 1 0 0 0 1 1h9.6a1 1 0 0 0 1-1V9.5"/></symbol>
+  <symbol id="i-xcircle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6"/><path d="M9.2 9.2l5.6 5.6M14.8 9.2l-5.6 5.6"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6"/></symbol>
+  <symbol id="i-puzzle" viewBox="0 0 24 24"><path d="M9.5 4.5a1.8 1.8 0 0 1 3.6 0c0 .8-.4 1.3-.4 1.7h4.3a1 1 0 0 1 1 1v3.6c.4 0 1-.4 1.8-.4a1.8 1.8 0 0 1 0 3.6c-.8 0-1.4-.4-1.8-.4v4.2a1 1 0 0 1-1 1h-4.2c0-.4.4-1 .4-1.8a1.8 1.8 0 0 0-3.6 0c0 .8.4 1.4.4 1.8H5.8a1 1 0 0 1-1-1v-4.2c-.4 0-1 .4-1.8.4a1.8 1.8 0 0 1 0-3.6c.8 0 1.4.4 1.8.4V7.2a1 1 0 0 1 1-1h4.1c0-.4-.4-.9-.4-1.7z"/></symbol>
+</svg>
+
+<div id="top">
+  <header id="titlebar">
+    <div id="tabs" role="tablist" aria-label="Tabs"></div>
+    <button id="new-tab-btn" title="New tab (Ctrl+T)" aria-label="New tab"><svg class="ic ic-sm"><use href="#i-plus"/></svg></button>
+    <div id="drag-space"></div>
+    <div id="win-controls">
+      <button class="win-btn" id="win-min" title="Minimize" aria-label="Minimize"><svg class="ic ic-win"><use href="#i-min"/></svg></button>
+      <button class="win-btn" id="win-max" title="Maximize" aria-label="Maximize"><svg class="ic ic-win"><use id="win-max-use" href="#i-max"/></svg></button>
+      <button class="win-btn win-close" id="win-close" title="Close" aria-label="Close"><svg class="ic ic-win"><use href="#i-close"/></svg></button>
+    </div>
+  </header>
+  <div id="toolbar">
+    <div class="nav-group">
+      <button class="tbtn" id="btn-back" title="Back (Alt+Left)" aria-label="Back"><svg class="ic"><use href="#i-back"/></svg></button>
+      <button class="tbtn" id="btn-forward" title="Forward (Alt+Right)" aria-label="Forward"><svg class="ic"><use href="#i-fwd"/></svg></button>
+      <button class="tbtn" id="btn-reload" title="Reload (Ctrl+R)" aria-label="Reload"><svg class="ic"><use href="#i-reload"/></svg></button>
+      <button class="tbtn" id="btn-newtab" title="New tab (Ctrl+T)" aria-label="New tab"><svg class="ic"><use href="#i-plus"/></svg></button>
+    </div>
+    <div id="omnibox-wrap">
+      <div id="omnibox">
+        <button id="site-shield" class="ombi-btn" title="Rave Shields" aria-label="Rave Shields"><svg class="ic"><use id="shield-use" href="#i-shield"/></svg></button>
+        <span id="incog-chip" hidden><svg class="ic ic-xs"><use href="#i-incog"/></svg>Incognito</span>
+        <input id="omnibox-input" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Search or enter address" aria-label="Address and search bar">
+        <button id="ombi-star" class="ombi-btn" title="Bookmark this page (Ctrl+D)" aria-label="Bookmark"><svg class="ic"><use id="star-use" href="#i-star"/></svg></button>
+      </div>
+      <div id="suggestions" class="menu suggestions" data-overlay="1" hidden role="listbox"></div>
+    </div>
+    <div class="tool-group">
+      <button class="tbtn" id="btn-adblock" title="Ad blocker" aria-label="Ad blocker"><svg class="ic"><use id="ab-btn-use" href="#i-shield"/></svg></button>
+      <button class="tbtn" id="btn-ext" title="Extensions" aria-label="Extensions"><svg class="ic"><use href="#i-puzzle"/></svg></button>
+      <button class="tbtn" id="btn-history" title="History (Ctrl+H)" aria-label="History"><svg class="ic"><use href="#i-history"/></svg></button>
+      <button class="tbtn" id="btn-downloads" title="Downloads (Ctrl+J)" aria-label="Downloads"><svg class="ic"><use href="#i-download"/></svg></button>
+      <button class="tbtn" id="btn-menu" title="Menu" aria-label="Menu"><svg class="ic"><use href="#i-menu"/></svg></button>
+    </div>
+  </div>
+  <div id="bookmarks-bar" aria-label="Bookmarks bar">
+    <div id="bm-items"></div>
+    <button id="bm-all" title="All bookmarks"><svg class="ic ic-sm"><use href="#i-folder"/></svg><span>All bookmarks</span></button>
+  </div>
+</div>
+
+<main id="view-root"></main>
+
+<div id="resize-handles" aria-hidden="true">
+  <div class="rh rh-n" data-edge="n"></div>
+  <div class="rh rh-s" data-edge="s"></div>
+  <div class="rh rh-e" data-edge="e"></div>
+  <div class="rh rh-w" data-edge="w"></div>
+  <div class="rh rh-ne" data-edge="ne"></div>
+  <div class="rh rh-nw" data-edge="nw"></div>
+  <div class="rh rh-se" data-edge="se"></div>
+  <div class="rh rh-sw" data-edge="sw"></div>
+</div>
+
+<div id="app-menu" class="menu" data-overlay="1" hidden role="menu">
+  <button class="menu-item" data-cmd="tab:new"><svg class="ic"><use href="#i-plus"/></svg><span class="mi-label">New tab</span><span class="mi-key">Ctrl+T</span></button>
+  <button class="menu-item" data-action="new-incognito"><svg class="ic"><use href="#i-incog"/></svg><span class="mi-label">New private tab</span><span class="mi-key">Ctrl+Shift+N</span></button>
+  <div class="menu-sep"></div>
+  <button class="menu-item" data-nav="history"><svg class="ic"><use href="#i-history"/></svg><span class="mi-label">History</span><span class="mi-key">Ctrl+H</span></button>
+  <button class="menu-item" data-nav="bookmarks"><svg class="ic"><use href="#i-bookmark"/></svg><span class="mi-label">Bookmarks</span><span class="mi-key">Ctrl+Shift+O</span></button>
+  <button class="menu-item" data-nav="downloads"><svg class="ic"><use href="#i-download"/></svg><span class="mi-label">Downloads</span><span class="mi-key">Ctrl+J</span></button>
+  <button class="menu-item" data-nav="passwords"><svg class="ic"><use href="#i-key"/></svg><span class="mi-label">Passwords</span></button>
+  <button class="menu-item" data-nav="extensions"><svg class="ic"><use href="#i-puzzle"/></svg><span class="mi-label">Extensions</span></button>
+  <div class="menu-sep"></div>
+  <button class="menu-item" data-action="import-run"><svg class="ic"><use href="#i-refresh"/></svg><span class="mi-label">Import Brave data again</span></button>
+  <div class="menu-sep"></div>
+  <button class="menu-item" data-nav="settings"><svg class="ic"><use href="#i-gear"/></svg><span class="mi-label">Settings</span></button>
+  <button class="menu-item" data-nav="flags"><svg class="ic"><use href="#i-grid"/></svg><span class="mi-label">Flags</span><span class="mi-key">rave://flags</span></button>
+  <button class="menu-item" data-nav="about"><svg class="ic"><use href="#i-info"/></svg><span class="mi-label">About Rave</span></button>
+  <button class="menu-item" data-cmd="window:fullscreen"><svg class="ic"><use href="#i-max"/></svg><span class="mi-label" id="mi-fullscreen-label">Full screen</span><span class="mi-key">F11</span></button>
+  <button class="menu-item" data-cmd="devtools"><svg class="ic"><use href="#i-edit"/></svg><span class="mi-label">Developer tools</span><span class="mi-key">F12</span></button>
+</div>
+
+<div id="tab-menu" class="menu" data-overlay="1" hidden role="menu"></div>
+
+<div id="shields-panel" class="panel" data-overlay="1" hidden>
+  <div class="panel-head">
+    <div class="panel-ic"><svg class="ic"><use id="sh-icon-use" href="#i-shield"/></svg></div>
+    <div class="panel-head-main">
+      <div class="panel-title" id="sh-title">Shields</div>
+      <div class="panel-sub" id="sh-sub">Ads and trackers are blocked.</div>
+    </div>
+  </div>
+  <div class="panel-row">
+    <div class="pr-main">
+      <div class="pr-title">Shields</div>
+      <div class="pr-sub">Block ads, trackers and clean tracking parameters.</div>
+    </div>
+    <label class="switch"><input type="checkbox" id="sh-shields-chk" data-setting="shields_enabled"><span class="track"></span></label>
+  </div>
+  <div class="panel-row" id="sh-adblock-row">
+    <div class="pr-main">
+      <div class="pr-title">Block ads and trackers</div>
+      <div class="pr-sub" id="sh-adblock-sub">EasyList and EasyPrivacy filters. Brave's ad-block engine.</div>
+    </div>
+    <label class="switch"><input type="checkbox" id="sh-adblock-chk" data-setting="adblock_enabled"><span class="track"></span></label>
+  </div>
+  <div class="panel-row" id="sh-strip-row">
+    <div class="pr-main">
+      <div class="pr-title">Strip tracking parameters</div>
+      <div class="pr-sub">Removes utm_*, fbclid, gclid, msclkid, igshid and similar.</div>
+    </div>
+    <label class="switch"><input type="checkbox" id="sh-strip-chk" data-setting="strip_tracking_params"><span class="track"></span></label>
+  </div>
+  <div class="panel-foot">
+    <span id="sh-host-line"></span>
+    <button class="link-btn" data-action="goto-view" data-view="settings">Settings</button>
+  </div>
+</div>
+
+<div id="adblock-panel" class="panel" data-overlay="1" hidden>
+  <div class="panel-head">
+    <div class="panel-ic"><svg class="ic"><use id="ab-icon-use" href="#i-shield"/></svg></div>
+    <div class="panel-head-main">
+      <div class="panel-title" id="ab-title">Ad blocker</div>
+      <div class="panel-sub" id="ab-sub">Ads and trackers are blocked.</div>
+    </div>
+  </div>
+  <div class="panel-row">
+    <div class="pr-main">
+      <div class="pr-title" id="ab-site-title">Block ads on this site</div>
+      <div class="pr-sub" id="ab-site-sub">Open a website to block ads on just that site.</div>
+    </div>
+    <label class="switch"><input type="checkbox" id="ab-site-chk" aria-label="Block ads on this site"><span class="track"></span></label>
+  </div>
+  <div class="panel-row">
+    <div class="pr-main">
+      <div class="pr-title">Ad blocker everywhere</div>
+      <div class="pr-sub">Uses EasyList and EasyPrivacy filters, with Rave Shields.</div>
+    </div>
+    <label class="switch"><input type="checkbox" id="ab-global-chk" aria-label="Ad blocker everywhere"><span class="track"></span></label>
+  </div>
+  <div class="panel-foot">
+    <span id="ab-host-line"></span>
+    <button class="link-btn" data-action="goto-view" data-view="extensions">Extensions</button>
+  </div>
+</div>
+
+<div id="modal-backdrop" data-overlay="1" hidden>
+  <div id="modal-card" role="dialog" aria-modal="true"></div>
+</div>
+
+<div id="startup-note" class="startup-note" data-overlay="1" hidden role="status"></div>
+
+<div id="toasts" data-overlay="1"></div>
+
+<script>/*__RAVE_JS__*/</script>
+</body>
+</html>

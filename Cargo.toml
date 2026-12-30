@@ -1,0 +1,39 @@
+[package]
+name = "rave"
+version = "0.2.1"
+edition = "2021"
+description = "Rave — a fast, privacy-first desktop browser shell in Rust, powered by Chromium (WebView2)."
+license = "MIT"
+build = "build.rs"
+
+[[bin]]
+name = "rave"
+path = "src/main.rs"
+
+[dependencies]
+wry = { version = "0.58.2", default-features = false, features = ["devtools"] }
+tao = { version = "0.35.3", default-features = false, features = ["rwh_06"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+cookie = "0.18"
+aes-gcm = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
+libloading = "0.8"
+adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[patch.crates-io]
+wry = { path = "vendor/wry" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 1
+debug = 1

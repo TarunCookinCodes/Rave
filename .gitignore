@@ -1,0 +1,12 @@
+# Build output
+/target/
+/release/
+*.pdb
+*.tmp
+
+# Local tool folders
+/.freebuff/
+/.cloud-attachments/
+
+# Packed test copies
+*.ravepacked
