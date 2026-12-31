@@ -41,6 +41,17 @@
       if (key === 'd') return 'bookmark_page';
       if (key === 'h') return 'open_history';
       if (key === 'j') return 'open_downloads';
+      if (key === '=' || key === '+' || e.key === '+' || e.key === '=') return 'zoom_in';
+      if (key === '-' || e.key === '-') return 'zoom_out';
+      if (key === '0') return 'zoom_reset';
+      return null;
+    }
+    if (ctrl && alt && !shift) {
+      if (key === 'c') return 'copy_url';
+      if (key === 'd') return 'duplicate_tab';
+      if (key === 'w') return 'close_other_tabs';
+      if (key === 'r') return 'rave_reader';
+      if (key === 'm') return 'rave_dark';
       return null;
     }
     if (!ctrl && !alt) {
@@ -57,65 +68,22 @@
     return null;
   }
 
-  // ------------------------------------------------------- F11 full screen hint
-  // Shown for 3 seconds after F11 full screen starts. Esc leaves full screen
-  // while the hint is armed, then normal page shortcuts apply again.
-  var fsState = { armed: false, host: null, timer: 0, fade: 0 };
-  function removeFsHost() {
-    if (fsState.host && fsState.host.parentNode) fsState.host.parentNode.removeChild(fsState.host);
-    fsState.host = null;
-  }
-  function hideFsHint() {
-    if (fsState.timer) { clearTimeout(fsState.timer); fsState.timer = 0; }
-    if (fsState.fade) { clearTimeout(fsState.fade); fsState.fade = 0; }
-    removeFsHost();
-  }
-  function showFsHint() {
-    hideFsHint();
-    var host = document.createElement('div');
-    host.id = '__rave_fullscreen_hint';
-    host.setAttribute('aria-hidden', 'true');
-    host.style.cssText = 'all:initial;position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;';
-    var shadow = host.attachShadow({ mode: 'closed' });
-    shadow.innerHTML =
-      '<style>' +
-      '.pill{position:fixed;top:22px;left:50%;transform:translate(-50%,0);display:flex;align-items:center;gap:10px;' +
-      'padding:9px 16px 9px 10px;border-radius:999px;background:rgba(20,21,30,.92);color:#f2f3fa;' +
-      'font:13px/1.2 "Segoe UI",system-ui,-apple-system,sans-serif;letter-spacing:normal;white-space:nowrap;' +
-      'box-shadow:0 10px 30px rgba(0,0,0,.35),0 2px 6px rgba(0,0,0,.25);border:1px solid rgba(255,255,255,.12);' +
-      'box-sizing:border-box;opacity:0;transition:opacity .25s ease,transform .25s ease;}' +
-      '.pill.in{opacity:1;}' +
-      '.pill.out{opacity:0;transform:translate(-50%,-6px);}' +
-      '.key{display:inline-flex;align-items:center;justify-content:center;min-width:34px;height:24px;padding:0 8px;' +
-      'border-radius:6px;background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.22);' +
-      'font:600 12px/1 "Segoe UI",system-ui,sans-serif;box-sizing:border-box;}' +
-      '</style>' +
-      '<div class="pill"><span class="key">Esc</span><span>Press Esc to exit full screen</span></div>';
-    (document.documentElement || document.body).appendChild(host);
-    fsState.host = host;
-    var pill = shadow.querySelector('.pill');
-    if (pill) requestAnimationFrame(function () { pill.className = 'pill in'; });
-    fsState.timer = setTimeout(function () {
-      fsState.timer = 0;
-      if (pill) pill.className = 'pill';
-      fsState.fade = setTimeout(removeFsHost, 300);
-    }, 3000);
-  }
-  function setFullscreenHint(on) {
-    fsState.armed = !!on;
-    if (on) showFsHint(); else hideFsHint();
-  }
-
   window.addEventListener('keydown', function (e) {
-    if (fsState.armed && e.key === 'Escape') {
+    if (e.key === 'Escape' && readerOverlay) {
       e.preventDefault();
       e.stopPropagation();
-      fsState.armed = false;
-      post({ type: 'shortcut', action: 'exit_fullscreen' });
+      dismissReader();
       return;
     }
     var action = shortcutFor(e);
     if (!action) return;
+    if (action === 'rave_reader' || action === 'rave_dark') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (action === 'rave_reader') toggleReader();
+      else toggleDark();
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
     post({ type: 'shortcut', action: action });
@@ -146,6 +114,23 @@
       e.stopPropagation();
     }
   }, true);
+
+  // --------------------------------------------------- fullscreen video (immersive)
+  // When a video (or any element) goes fullscreen we tell the shell so it can
+  // hide all browser chrome and show only the content.
+  var fsOn = false;
+  function reportFs() {
+    var el = document.fullscreenElement || document.webkitFullscreenElement;
+    var on = !!el;
+    if (on !== fsOn) {
+      fsOn = on;
+      post({ type: 'video:fs', on: on });
+    }
+  }
+  document.addEventListener('fullscreenchange', reportFs, true);
+  document.addEventListener('webkitfullscreenchange', reportFs, true);
+  document.addEventListener('webkitbeginfullscreen', reportFs, true);
+  document.addEventListener('webkitendfullscreen', reportFs, true);
 
   // ----------------------------------------------------------- resize strips
   var resizeRoot = null;
@@ -349,7 +334,8 @@
     function query(force) {
       var origin = originNow();
       if (!origin) return;
-      if (passwordFields().length === 0) return;
+      // Cheap existence check: passwordFields() forces layout, so use it only for UI.
+      if (!document.querySelector('input[type="password"]')) return;
       var now = Date.now();
       if (!force && now - state.lastQuery < 700) return;
       state.lastQuery = now;
@@ -414,7 +400,8 @@
         state.matches = [];
         hide();
       }
-      if (!sawPasswordOnPage && passwordFields().length > 0) {
+      // No layout work on the timer: only look for a password field that appeared later.
+      if (!sawPasswordOnPage && document.querySelector('input[type="password"]')) {
         sawPasswordOnPage = true;
         query(true);
       }
@@ -496,18 +483,163 @@
     if (document.readyState !== 'loading') scan(document);
   })();
 
+  // ------------------------------------------------------- reader + dark mode
+  var DARK_KEY = '__rave_dark';
+  var darkStyleEl = null;
+
+  function darkWanted() {
+    try { return localStorage.getItem(DARK_KEY) === '1'; } catch (_) { return false; }
+  }
+
+  function applyDark(on) {
+    if (darkStyleEl && darkStyleEl.parentNode) { darkStyleEl.parentNode.removeChild(darkStyleEl); darkStyleEl = null; }
+    if (!on) return;
+    darkStyleEl = document.createElement('style');
+    darkStyleEl.id = '__rave_dark_style';
+    darkStyleEl.textContent =
+      'html{background-color:#121417!important;color-scheme:dark!important;}' +
+      'html{filter:invert(1) hue-rotate(180deg);}' +
+      'img,picture,video,canvas,iframe,object,embed,map{filter:invert(1) hue-rotate(180deg)!important;}';
+    (document.head || document.documentElement).appendChild(darkStyleEl);
+  }
+
+  function toggleDark() {
+    var on = !darkWanted();
+    try { localStorage.setItem(DARK_KEY, on ? '1' : '0'); } catch (_) {}
+    applyDark(on);
+    if (typeof console !== 'undefined') console.log('Rave dark mode ' + (on ? 'on' : 'off'));
+  }
+
+  function applyStoredDark() {
+    if (darkWanted()) applyDark(true);
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', applyStoredDark, { once: true });
+  } else {
+    applyStoredDark();
+  }
+
+  var readerOverlay = null;
+
+  function dismissReader() {
+    if (readerOverlay && readerOverlay.parentNode) readerOverlay.parentNode.removeChild(readerOverlay);
+    if (readerOverlay && readerOverlay._close && readerOverlay._close.parentNode) {
+      readerOverlay._close.parentNode.removeChild(readerOverlay._close);
+    }
+    readerOverlay = null;
+  }
+
+  function pickArticle() {
+    var sel = ['article', '[role=main]', 'main', '.post-content', '.article-body', '.entry-content', '.markdown-body'];
+    for (var i = 0; i < sel.length; i++) {
+      var el = document.querySelector(sel[i]);
+      if (el && (el.innerText || '').length > 400) return el;
+    }
+    // score elements by text density
+    var best = null, bestScore = 0;
+    var all = document.body ? document.body.querySelectorAll('div,section') : [];
+    for (var j = 0; j < all.length && j < 2000; j++) {
+      var e2 = all[j];
+      if (e2.id === '__rave_reader_overlay') continue;
+      var txt = (e2.innerText || '').trim();
+      if (txt.length < 600) continue;
+      var links = 0;
+      var as = e2.querySelectorAll('a');
+      for (var k = 0; k < as.length; k++) links += (as[k].innerText || '').length;
+      var score = txt.length - 3 * links;
+      if (score > bestScore) { bestScore = score; best = e2; }
+    }
+    return best;
+  }
+
+  function sanitizeClone(src) {
+    var clone = src.cloneNode(true);
+    var drop = ['script', 'style', 'noscript', 'iframe', 'form', 'nav', 'header', 'footer', 'svg', 'link'];
+    for (var i = 0; i < drop.length; i++) {
+      var list = clone.querySelectorAll(drop[i]);
+      for (var j = list.length - 1; j >= 0; j--) list[j].remove();
+    }
+    var all = clone.querySelectorAll('*');
+    for (var k = all.length - 1; k >= 0; k--) {
+      var el = all[k];
+      var attrs = el.attributes;
+      for (var a = attrs.length - 1; a >= 0; a--) {
+        var n = attrs[a].name.toLowerCase();
+        if (n.indexOf('on') === 0 || n === 'srcset' || n === 'style' || n === 'id' || n.indexOf('data-') === 0) {
+          el.removeAttribute(attrs[a].name);
+        }
+      }
+      if (el.tagName === 'IMG') {
+        var s = el.getAttribute('src') || '';
+        if (!/^https?:|^data:/.test(s)) el.remove();
+      }
+      if (!el.textContent || el.textContent.trim() === '') {
+        if (!['IMG', 'BR', 'HR'].includes(el.tagName) && !el.querySelector('img')) el.remove();
+      }
+    }
+    return clone;
+  }
+
+  function toggleReader() {
+    if (readerOverlay) {
+      dismissReader();
+      return;
+    }
+    var art = pickArticle();
+    var words = 0;
+    var text = '';
+    if (art) {
+      text = art.innerText || '';
+      words = text.split(/\s+/).length;
+    }
+    var mins = Math.max(1, Math.round(words / 225));
+    var light = true;
+    try { light = !window.matchMedia('(prefers-color-scheme: dark)').matches; } catch (_) {}
+
+    readerOverlay = document.createElement('div');
+    readerOverlay.id = '__rave_reader_overlay';
+    readerOverlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;overflow-y:auto;' +
+      'background:' + (light ? '#fafaf5' : '#17181c') + ';color:' + (light ? '#1f2328' : '#e8e6e1') + ';' +
+      'font:400 19px/1.65 Georgia,"Times New Roman",serif;';
+    readerOverlay.setAttribute('tabindex', '-1');
+
+    var head = document.createElement('div');
+    head.style.cssText = 'max-width:720px;margin:0 auto;padding:48px 24px 0;' +
+      'font:600 12px/1.5 "Segoe UI",system-ui,sans-serif;text-transform:uppercase;letter-spacing:.08em;' +
+      'color:' + (light ? '#6b7280' : '#9ca3af') + ';';
+    head.innerHTML = 'Rave Reader &nbsp;·&nbsp; ' + (document.title || location.hostname || '') +
+      ' &nbsp;·&nbsp; ~' + mins + ' min read';
+
+    var closeBtn = document.createElement('button');
+    closeBtn.textContent = '\u2715 Close';
+    closeBtn.setAttribute('aria-label', 'Exit reader mode');
+    closeBtn.style.cssText = 'position:fixed;top:16px;right:16px;z-index:2147483648;cursor:pointer;' +
+      'border:1px solid ' + (light ? '#d1d5db' : '#3f4148') + ';background:' + (light ? '#fff' : '#22242a') + ';color:' + (light ? '#374151' : '#d1d5db') + ';' +
+      'border-radius:6px;padding:6px 14px;font:600 13px/1 "Segoe UI",system-ui,sans-serif;';
+    closeBtn.addEventListener('click', function () {
+      dismissReader();
+    });
+
+    var body = document.createElement('div');
+    body.style.cssText = 'max-width:720px;margin:0 auto;padding:24px 24px 96px;';
+    if (art) {
+      var clone = sanitizeClone(art);
+      body.appendChild(clone);
+    } else {
+      body.textContent = 'No article content could be extracted from this page.';
+    }
+
+    readerOverlay.appendChild(head);
+    readerOverlay.appendChild(body);
+    document.body ? document.body.appendChild(readerOverlay) : document.documentElement.appendChild(readerOverlay);
+    document.body.appendChild(closeBtn);
+    readerOverlay._close = closeBtn;
+    readerOverlay.focus();
+  }
+
   try {
     Object.defineProperty(window, '__raveAutofill', {
       value: function (payload) { autofill.receive(payload); },
-      writable: false,
-      configurable: false,
-      enumerable: false
-    });
-  } catch (_) {}
-
-  try {
-    Object.defineProperty(window, '__raveFsHint', {
-      value: function (on) { setFullscreenHint(on); },
       writable: false,
       configurable: false,
       enumerable: false

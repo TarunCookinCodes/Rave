@@ -9,6 +9,25 @@ type Hrgn = *mut c_void;
 type Hgdiobj = *mut c_void;
 type Hglobal = *mut c_void;
 
+/// Raise this process to HIGH priority class so the UI shell (event loop, IPC
+/// dispatch, chrome painting) never waits behind ordinary-priority background work.
+/// Renderer work lives in separate WebView2 processes and is unaffected.
+#[cfg(windows)]
+pub fn set_high_priority() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetPriorityClass(process: *mut c_void, priority: u32) -> i32;
+    }
+    const PROCESS_HIGH_PRIORITY: u32 = 0x0000_0080;
+    unsafe {
+        SetPriorityClass(GetCurrentProcess(), PROCESS_HIGH_PRIORITY);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_high_priority() {}
+
 const GW_CHILD: u32 = 5;
 const GW_HWNDNEXT: u32 = 2;
 const SWP_NOSIZE: u32 = 0x0001;
@@ -23,7 +42,6 @@ const CF_UNICODETEXT: u32 = 13;
 const GMEM_MOVEABLE: u32 = 0x0002;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const SW_RESTORE: i32 = 9;
-const SW_MAXIMIZE: i32 = 3;
 
 #[link(name = "user32")]
 extern "system" {
@@ -172,19 +190,6 @@ pub fn set_window_region(hwnd: isize, rects: Option<&[(i32, i32, i32, i32)]>) {
                 }
             }
         }
-    }
-}
-
-/// Restore, then maximize a window so Windows computes the normal maximized frame.
-/// Needed after borderless fullscreen: the restored placement can leave the window
-/// marked as maximized while it still covers the whole screen.
-pub fn remaximize(hwnd: isize) {
-    if hwnd == 0 {
-        return;
-    }
-    unsafe {
-        ShowWindow(hwnd as Hwnd, SW_RESTORE);
-        ShowWindow(hwnd as Hwnd, SW_MAXIMIZE);
     }
 }
 
@@ -718,26 +723,11 @@ fn part_path(dest: &std::path::Path, i: usize) -> std::path::PathBuf {
     std::path::PathBuf::from(s)
 }
 
-/// Headers for one download request. Uses the browser's real User-Agent so
-/// servers that check the client do not reject the download.
-fn dl_headers(ua: &str, extra: &str) -> String {
-    let ua = ua.trim();
-    let ua = if ua.is_empty() {
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    } else {
-        ua
-    };
-    format!(
-        "User-Agent: {ua}\r\nAccept: */*\r\nAccept-Language: en-US,en;q=0.9\r\nAccept-Encoding: identity\r\n{extra}"
-    )
-}
-
 fn parallel_parts(
     url: &str,
     dest: &std::path::Path,
     total: u64,
     n: usize,
-    ua: &str,
 ) -> Result<(), String> {
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -752,55 +742,35 @@ fn parallel_parts(
         let url = url.to_string();
         let pp = part_path(dest, i);
         let failed = failed.clone();
-        let headers = dl_headers(ua, &format!("Range: bytes={start}-{end}\r\n"));
         handles.push(std::thread::spawn(move || -> Result<std::path::PathBuf, String> {
-            let mut last_err = String::new();
-            // One free retry per part: a single dropped connection no longer
-            // pushes the whole download back to a slow single stream.
-            for attempt in 0..2 {
+            let mut f = std::fs::File::create(&pp).map_err(|e| e.to_string())?;
+            let mut written: u64 = 0;
+            let headers = format!("Range: bytes={start}-{end}\r\nAccept-Encoding: identity\r\n");
+            let res = http_stream(&url, &headers, 30000, &mut |chunk| {
                 if failed.load(Ordering::Relaxed) {
-                    last_err = "cancelled".to_string();
-                    break;
+                    return Err("cancelled".to_string());
                 }
-                let mut f = match std::fs::File::create(&pp) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        last_err = e.to_string();
-                        break;
-                    }
-                };
-                let mut written: u64 = 0;
-                let res = http_stream(&url, &headers, 30000, &mut |chunk| {
-                    if failed.load(Ordering::Relaxed) {
-                        return Err("cancelled".to_string());
-                    }
-                    f.write_all(chunk).map_err(|e| e.to_string())?;
-                    written += chunk.len() as u64;
-                    if written > want {
-                        return Err("range overrun".to_string());
-                    }
-                    Ok(())
-                });
-                match &res {
-                    Ok((206, _, got)) if *got == want => return Ok(pp),
-                    Ok((206, _, got)) => last_err = format!("short part ({got}/{want})"),
-                    Ok((status, _, _)) => {
-                        last_err = format!("HTTP {status}");
-                        break;
-                    }
-                    Err(e) => last_err = e.clone(),
+                f.write_all(chunk).map_err(|e| e.to_string())?;
+                written += chunk.len() as u64;
+                if written > want {
+                    return Err("range overrun".to_string());
                 }
-                drop(f);
-                let _ = std::fs::remove_file(&pp);
-                if attempt == 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
+                Ok(())
+            });
+            let bad = match &res {
+                Ok((206, _, got)) if *got == want => None,
+                Ok((206, _, got)) => Some(format!("short part ({got}/{want})")),
+                Ok((status, _, _)) => Some(format!("HTTP {status}")),
+                Err(e) => Some(e.clone()),
+            };
+            match bad {
+                None => Ok(pp),
+                Some(e) => {
+                    failed.store(true, Ordering::Relaxed);
+                    let _ = std::fs::remove_file(&pp);
+                    Err(e)
                 }
             }
-            if !failed.load(Ordering::Relaxed) {
-                failed.store(true, Ordering::Relaxed);
-            }
-            let _ = std::fs::remove_file(&pp);
-            Err(if last_err.is_empty() { "part failed".to_string() } else { last_err })
         }));
     }
     let mut parts: Vec<std::path::PathBuf> = Vec::new();
@@ -855,11 +825,10 @@ fn parallel_parts(
     Ok(())
 }
 
-fn single_stream(url: &str, dest: &std::path::Path, ua: &str) -> Result<(), String> {
+fn single_stream(url: &str, dest: &std::path::Path) -> Result<(), String> {
     use std::io::Write;
     let mut f = std::fs::File::create(dest).map_err(|e| e.to_string())?;
-    let headers = dl_headers(ua, "");
-    let res = http_stream(url, &headers, 30000, &mut |chunk| {
+    let res = http_stream(url, "Accept-Encoding: identity\r\n", 30000, &mut |chunk| {
         f.write_all(chunk).map_err(|e| e.to_string())
     });
     match res {
@@ -883,16 +852,12 @@ fn single_stream(url: &str, dest: &std::path::Path, ua: &str) -> Result<(), Stri
 /// Download `url` into `dest` using up to `parts` (max 32) parallel HTTP Range
 /// connections, like a segmented download manager. Falls back to one stream
 /// when the server does not support ranges or a part fails.
-pub fn download_parallel(url: &str, dest: &std::path::Path, parts: usize, user_agent: &str) -> Result<(), String> {
+pub fn download_parallel(url: &str, dest: &std::path::Path, parts: usize) -> Result<(), String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("unsupported url".to_string());
     }
     let want_parts = parts.clamp(1, 32);
-    if want_parts <= 1 {
-        return single_stream(url, dest, user_agent);
-    }
-    let probe_headers = dl_headers(user_agent, "Range: bytes=0-0\r\n");
-    let probe = unsafe { winreq_open(url, &probe_headers, 20000) };
+    let probe = unsafe { winreq_open(url, "Range: bytes=0-0\r\nAccept-Encoding: identity\r\n", 20000) };
     if let Ok(req) = probe {
         let status = winreq_status(&req);
         let cr = winreq_header(&req, "Content-Range");
@@ -902,13 +867,190 @@ pub fn download_parallel(url: &str, dest: &std::path::Path, parts: usize, user_a
                 if total > 0 {
                     // One part per 512 KiB, at most `want_parts`, one part minimum.
                     let n = ((total / (512 * 1024)).max(1) as usize).min(want_parts);
-                    if n > 1 && parallel_parts(url, dest, total, n, user_agent).is_ok() {
+                    if n > 1 && parallel_parts(url, dest, total, n).is_ok() {
                         return Ok(());
                     }
                 }
             }
         }
     }
-    single_stream(url, dest, user_agent)
+    single_stream(url, dest)
+}
+
+// ---------------------------------------------------------------------------
+// Display adapter inventory (GPU detection)
+// ---------------------------------------------------------------------------
+
+/// True when an adapter description/vendor pair looks like a discrete GPU
+/// (dGPU), as opposed to an integrated one. NVIDIA is always discrete; AMD
+/// dGPUs say "Radeon RX"/"Radeon PRO"; Intel dGPUs say "Arc".
+#[cfg(windows)]
+fn is_discrete_gpu(desc: &str, vendor_id: &str) -> bool {
+    let v = vendor_id.to_ascii_uppercase();
+    if v.contains("VEN_10DE") {
+        return true;
+    }
+    let d = desc.to_ascii_lowercase();
+    d.contains("geforce") || d.contains("nvidia") || d.contains("radeon rx")
+        || d.contains("radeon pro") || d.contains("arc")
+}
+
+/// Display adapter inventory from the PnP display class registry
+/// (`Control\Class\{4d36e968-...}`). Returns `(adapter_count, has_discrete)`.
+///
+/// Rave uses this to pick a safe browser flag set per machine:
+/// - Normal machines (iGPU, hybrid iGPU+dGPU, dGPU-only) keep the full GPU
+///   acceleration flags; `--force_high_performance_gpu` already biases
+///   Chromium toward the discrete GPU on hybrid laptops.
+/// - Machines with no display adapter at all (VMs without drivers, headless
+///   rigs) drop the GPU flags so Chromium never spawns a GPU process that
+///   can only fail.
+///
+/// Fail-safe: any registry read error returns `(1, true)` — keeping the full
+/// flag set. A false "no GPU" verdict would be worse than a false "has GPU".
+#[cfg(windows)]
+pub fn display_adapter_info() -> Result<(usize, bool), String> {
+    use std::ptr;
+
+    const KEY_READ: u32 = 0x2001F;
+    const ERROR_NO_MORE_ITEMS: i32 = 259;
+    const REG_SZ: u32 = 1;
+    const DISPLAY_CLASS: &str =
+        "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002 as *mut c_void;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            key: *mut c_void,
+            sub_key: *const u16,
+            reserved: u32,
+            options: u32,
+            result: *mut *mut c_void,
+        ) -> i32;
+        fn RegEnumKeyExW(
+            key: *mut c_void,
+            index: u32,
+            name: *mut u16,
+            name_len: *mut u32,
+            reserved: *mut u32,
+            class: *mut u16,
+            class_len: *mut u32,
+            last_write: *mut i64,
+        ) -> i32;
+        fn RegQueryValueExW(
+            key: *mut c_void,
+            value_name: *const u16,
+            reserved: *mut u32,
+            value_type: *mut u32,
+            buffer: *mut u8,
+            buffer_size: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(key: *mut c_void) -> i32;
+    }
+
+    unsafe fn read_string(key: *mut c_void, name: &str) -> Option<String> {
+        let mut buf = vec![0u8; 512];
+        let mut size = buf.len() as u32;
+        let mut vtype = REG_SZ;
+        let wname = wide(name);
+        let rc = RegQueryValueExW(
+            key,
+            wname.as_ptr(),
+            ptr::null_mut(),
+            &mut vtype,
+            buf.as_mut_ptr(),
+            &mut size,
+        );
+        if rc != 0 || vtype != REG_SZ {
+            return None;
+        }
+        let len = (size as usize).min(buf.len());
+        let wchars: Vec<u16> = buf[..len]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let s = String::from_utf16_lossy(&wchars)
+            .trim_end_matches('\0')
+            .to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    let path = wide(DISPLAY_CLASS);
+    let mut hkey = ptr::null_mut();
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            path.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if rc != 0 || hkey.is_null() {
+        return Err(format!("display class key unavailable (rc={rc})"));
+    }
+
+    let mut count = 0usize;
+    let mut discrete = false;
+    let mut name_buf = [0u16; 260];
+    let mut idx = 0u32;
+    loop {
+        let mut name_len = 0u32;
+        let rc = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                idx,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if rc == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if rc != 0 {
+            break;
+        }
+        idx += 1;
+        // Adapter subkeys are named "0000".."000F" (4 hex chars).
+        let sub: Vec<u16> = name_buf[..name_len as usize].iter().copied().collect();
+        let sub_str = String::from_utf16_lossy(&sub);
+        let looks_like_adapter =
+            sub_str.len() == 4 && sub_str.chars().all(|c| c.is_ascii_hexdigit());
+        if !looks_like_adapter {
+            continue;
+        }
+        count += 1;
+        let mut subkey = ptr::null_mut();
+        let sw = wide(&sub_str);
+        let rc2 = unsafe { RegOpenKeyExW(hkey, sw.as_ptr(), 0, KEY_READ, &mut subkey) };
+        if rc2 == 0 && !subkey.is_null() {
+            let (desc, vendor) = unsafe {
+                (
+                    read_string(subkey, "DriverDesc").unwrap_or_default(),
+                    read_string(subkey, "VendorId").unwrap_or_default(),
+                )
+            };
+            if is_discrete_gpu(&desc, &vendor) {
+                discrete = true;
+            }
+            unsafe { RegCloseKey(subkey) };
+        }
+    }
+    unsafe { RegCloseKey(hkey) };
+    Ok((count, discrete))
+}
+
+#[cfg(not(windows))]
+pub fn display_adapter_info() -> Result<(usize, bool), String> {
+    Ok((1, true))
 }
 

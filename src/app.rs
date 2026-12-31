@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::{json, Value};
 use tao::event_loop::EventLoopProxy;
@@ -33,12 +33,105 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const TITLEBAR_H: f64 = 40.0;
 const TOOLBAR_H: f64 = 46.0;
 const BOOKMARKS_H: f64 = 32.0;
-const BROWSER_ARGS: &str =
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
+/// Hard cap on the in-memory + on-disk history list. Oldest entries are dropped
+/// when the cap is exceeded, bounding memory and JSON write cost.
+const MAX_HISTORY: usize = 5_000;
+const BROWSER_ARGS: &str = concat!(
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion,",
+    "msWebView2EnableTrackingPrevention,msEdgeAutofill,msEdgeShopping,msEdgeWallet,EdgeFeedback,",
+    "AutofillServerCommunication,OptimizationHints,MediaRouter,SkiaGraphite,Translate,",
+    "SiteIsolation,RendererConsistencyCheck,RendererCodeIntegrity,AutofillDownloadManager ",
+    "--enable-features=BackForwardCache,msWebView2CodeCache,UseCompositorClockVSyncInterval," ,
+    "NetworkServiceInProcess ",
+    "--autoplay-policy=no-user-gesture-required ",
+    "--enable-quic --disk-cache-size=536870912 ",
+    "--disable-background-networking --disable-domain-reliability ",
+    "--disable-client-side-phishing-detection --disable-sync --metrics-recording-only ",
+    // Keep hidden/backgrounded pages (predictive prefetch, memory-saver tabs) at full
+    // speed: no throttling, no freezing, no occlusion tracking. Without these the
+    // "instant" page would actually be slow on first paint.
+    "--disable-backgrounding-occluded-windows --disable-renderer-backgrounding ",
+    "--disable-background-timer-throttling ",
+    // Compile page scripts with the fast V8 baseline compiler at once. Short scripts
+    // (page widgets, Speedometer-style tests) run before V8 would tier them up.
+    "--js-flags=--always-sparkplug "
+);
 
-/// Browser arguments for the WebView2 environment. RAVE_BROWSER_ARGS overrides them for testing.
+/// GPU acceleration flags. Applied only when the machine actually has a display
+/// adapter (see `gpu_info`): on headless/VM rigs without a display driver the
+/// Chromium GPU process cannot start, so those machines get the CPU-safe set
+/// instead of flags that would just fail. `--force_high_performance_gpu`
+/// biases hybrid laptops (iGPU + dGPU) toward the discrete GPU automatically,
+/// so no per-app setup is needed on any machine.
+const GPU_FLAGS: &str = concat!(
+    "--enable-gpu-rasterization --enable-zero-copy --force_high_performance_gpu ",
+    "--ignore-gpu-blocklist --disable-gpu-vsync --enable-gpu --enable-gpu-compositing ",
+    "--disable-frame-rate-limit "
+);
+
+/// Cached display adapter inventory: (adapter_count, has_discrete_gpu).
+/// Computed once per process. On error defaults to (1, true) so the full GPU
+/// flag set is kept unless we are certain no adapter exists.
+static GPU_INFO: OnceLock<(usize, bool)> = OnceLock::new();
+
+fn gpu_info() -> (usize, bool) {
+    *GPU_INFO.get_or_init(|| platform::display_adapter_info().unwrap_or((1, true)))
+}
+
+/// Browser arguments for the WebView2 engine. RAVE_BROWSER_ARGS adds extra flags on top.
 fn browser_args() -> String {
-    std::env::var("RAVE_BROWSER_ARGS").unwrap_or_else(|_| BROWSER_ARGS.to_string())
+    let raster = raster_threads();
+    let (adapters, _discrete) = gpu_info();
+    // Renderer processes scale with cores: low-end machines save IPC and
+    // memory overhead; high-end machines still cap at 6.
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+    let renderers = cores.saturating_sub(1).clamp(2, 6);
+    // RAVE_BROWSER_ARGS_OVERRIDE replaces the whole flag set (used by benchmark runs).
+    if let Ok(full) = std::env::var("RAVE_BROWSER_ARGS_OVERRIDE") {
+        if !full.trim().is_empty() {
+            return full;
+        }
+    }
+    let head = format!(
+        "{BROWSER_ARGS}--num-raster-threads={raster} --renderer-process-limit={renderers} "
+    );
+    // Turbo mode (RAVE_TURBO=1): the most aggressive safe speed flags.
+    // --no-sandbox removes the per-renderer broker process overhead on Windows.
+    // --disable-ipc-flooding-protection removes IPC rate limiting between the
+    // shell UI and the content renderer (heavy IPC on Rave's tab protocol).
+    // --disable-features=RendererVirtualMemory + --disable-in-process-stack-traces
+    // trim renderer setup; --enable-low-end-device-mode is off, we bias hard.
+    let turbo = if std::env::var("RAVE_TURBO").map(|v| v == "1").unwrap_or(false) {
+        concat!(
+            "--no-sandbox --disable-ipc-flooding-protection ",
+            "--disable-features=RendererVirtualMemory,MediaCapabilitiesDebug ",
+            "--disable-features=TranslateUI,WebRtcHideLocalIpsWithMdns ",
+            "--enable-features=SharedArrayBufferUnrestricted ",
+            "--disable-partial-raster --disable-skia-runtime-bufs --disable-image-decoding-limiters "
+        )
+    } else {
+        ""
+    };
+    let head = format!("{head}{turbo}");
+    let gpu = if adapters == 0 { "" } else { GPU_FLAGS };
+    match std::env::var("RAVE_BROWSER_ARGS") {
+        Ok(extra) if !extra.trim().is_empty() => {
+            format!("{head}{gpu}{}", extra.trim())
+        }
+        _ => format!("{head}{gpu}"),
+    }
+}
+
+/// Tab id reserved for the background prefetch WebView. No real tab ever uses it,
+/// so all its tab-scoped events (nav, title, IPC) are silently dropped by the
+/// app's tab lookups.
+const PREFETCH_TAB_ID: u64 = u64::MAX;
+
+/// Number of raster threads: capped at 8 to stay friendly to low-end machines.
+fn raster_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(2)
 }
 
 /// Events delivered to the Tao event loop from WebView handlers, IPC and worker threads.
@@ -74,7 +167,6 @@ pub enum UserEvent {
     },
     ExternalUrl(String),
     DownloadStarted {
-        tab_id: u64,
         url: String,
         filename: String,
         path: String,
@@ -85,14 +177,9 @@ pub enum UserEvent {
         success: bool,
     },
     ParallelDone {
-        tab_id: u64,
         url: String,
         path: Option<String>,
         success: bool,
-    },
-    /// The WebView2 fallback download never started; mark the entry failed.
-    DownloadFallbackTimeout {
-        url: String,
     },
     ImportFinished(Result<ImportBundle, String>),
     ExtensionInstalled {
@@ -106,8 +193,12 @@ pub enum UserEvent {
         result: Result<Option<crate::update::UpdateInfo>, String>,
         manual: bool,
     },
-    /// Finish a fullscreen change once the asynchronous window resize is done.
-    Relayout,
+    /// Cosmetic ad-block script for a page, built on a worker thread.
+    CosmeticReady {
+        tab_id: u64,
+        url: String,
+        script: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +226,8 @@ struct Tab {
     last_active: std::time::Instant,
     /// True when Memory Saver closed this tab's WebView to free memory.
     sleeping: bool,
+    /// Page zoom level (1.0 = 100%). Clamped to 0.25..=5.0, applied to the WebView.
+    zoom: f64,
 }
 
 impl Tab {
@@ -157,8 +250,21 @@ impl Tab {
             blocked: Arc::new(AtomicU32::new(0)),
             last_active: std::time::Instant::now(),
             sleeping: false,
+            zoom: 1.0,
         }
     }
+}
+
+/// A hidden, off-screen WebView pre-loading a URL the user is most likely to open
+/// next (typed into the address bar, hovered link, or the next top-site tile). When
+/// the user really navigates there, this WebView is handed to the tab instead of a
+/// fresh one being built: the page is already parsed, compiled and cached, so it
+/// appears in a blink. Shared with every tab through the same WebView2 environment,
+/// which also keeps the disk/memory HTTP cache warm for the next visit.
+struct Prefetch {
+    url: String,
+    webview: WebView,
+    hwnd: isize,
 }
 
 pub struct App {
@@ -169,19 +275,32 @@ pub struct App {
     bookmarks: Vec<Bookmark>,
     history: Vec<HistoryEntry>,
     history_lower: Vec<(String, String)>,
+    /// True once `history_lower` has been built from `history`. The index is built
+    /// lazily on first use so startup does not pay the O(history) string-allocation
+    /// cost before the window is even shown.
+    history_indexed: bool,
     top_sites: Vec<TopSiteUi>,
     credentials: Vec<Credential>,
     vault_error: Option<String>,
     chrome: WebView,
     chrome_hwnd: isize,
-    /// False while the browser UI is hidden in full screen.
-    chrome_visible: bool,
     web_ctx: WebContext,
     proxy: EventLoopProxy<UserEvent>,
     tabs: Vec<Tab>,
     active: usize,
+    /// Tab ids in most-recently-used order (front = newest). Ctrl+Tab / Ctrl+Shift+Tab
+    /// cycle in this order, like Chrome and Edge, instead of visual left-to-right.
+    mru: Vec<u64>,
+    /// Memo for omnibox suggestions: the last input and its result, so re-sending
+    /// an unchanged suggestion request costs a clone instead of a full history scan.
+    suggest_cache_in: String,
+    suggest_cache_out: Vec<Suggestion>,
     next_tab_id: u64,
     next_bookmark_id: u64,
+    /// Predictive prefetch slot (at most one, replaced when a better candidate appears).
+    prefetch: Option<Prefetch>,
+    /// Throttle: only start a new prefetch this often, so typing does not thrash RAM.
+    prefetch_last_start: std::time::Instant,
     overlay_rects: Vec<OverlayRect>,
     importing: bool,
     import_error: Option<String>,
@@ -195,14 +314,6 @@ pub struct App {
     shields_strip: Arc<AtomicBool>,
     /// Flag: split HTTP(S) downloads into parallel Range parts.
     parallel_dl: Arc<AtomicBool>,
-    /// Tab whose page shows the "Press Esc to exit full screen" hint, if any.
-    fs_notice_tab: Option<u64>,
-    /// URLs that should download through WebView2 after a failed parallel attempt.
-    dl_native_ok: Arc<Mutex<HashSet<String>>>,
-    /// URLs currently downloading through the WebView2 fallback.
-    dl_native_running: Arc<Mutex<HashSet<String>>>,
-    /// URLs whose WebView2 download Rave cancelled to start the parallel downloader.
-    dl_cancelled: Arc<Mutex<HashSet<String>>>,
     adblock: Arc<adblock::Adblock>,
     adblock_enabled: Arc<AtomicBool>,
     extensions: Vec<ExtensionInfo>,
@@ -222,11 +333,57 @@ pub struct App {
     pending_toasts: Vec<String>,
     last_maximized: bool,
     last_fullscreen: bool,
-    /// True when the window was maximized before it went fullscreen.
-    fs_was_maximized: bool,
-    /// True when the window must be maximized again after leaving fullscreen.
-    fs_remaximize: bool,
+    /// True while the window is minimized. Content WebViews then report invisible to
+    /// the engine, so Chromium drops into its low-activity state.
+    minimized: bool,
+    /// Next time for the periodic Memory Saver / update check.
+    next_tick: std::time::Instant,
+    /// History changed and still has to be written to disk (debounced).
+    history_dirty: bool,
+    history_due: std::time::Instant,
+    /// Top-sites grid rebuild (full O(history) scan) is deferred and debounced:
+    /// page loads mark it dirty instead of rebuilding on every navigation.
+    top_sites_dirty: bool,
+    top_sites_due: std::time::Instant,
+    /// Tab titles waiting to be coalesced into one history/session/UI update.
+    /// Pages fire several document.title events while loading; handling each one
+    /// linearly scans history and re-serializes the session file.
+    pending_titles: Vec<(u64, String)>,
+    title_dirty: bool,
+    title_due: std::time::Instant,
+    /// Session file changed and still has to be written to disk (debounced).
+    session_dirty: bool,
+    session_due: std::time::Instant,
+    /// Bytes last written to session.json, so identical saves are skipped.
+    last_session: Vec<u8>,
+    /// JSON last sent to the UI, so identical state pushes are skipped.
+    last_state_json: Vec<u8>,
+    /// Per-site zoom changes waiting to be written to state.json (debounced).
+    zoom_dirty: bool,
+    zoom_due: std::time::Instant,
+    /// Last blocked-request count reported to the UI, so shields:count fires on change.
+    last_shield_count: u32,
+    /// True when the active page is showing an element (e.g. a video) in
+    /// fullscreen: all Rave chrome is hidden so only the content shows.
+    video_fs: bool,
+    /// Tab id + time of a pending "press close again" confirmation (confirm_close flag).
+    close_arm: Option<(u64, std::time::Instant)>,
+    /// True when at least one extension is installed. With none installed the engine
+    /// does not load its extension system, which saves memory and startup time.
+    extensions_enabled: bool,
     pub should_exit: bool,
+    /// Benchmark mode: when RAVE_BENCH_URL is set, drive the loaded page's test
+    /// (e.g. Speedometer) automatically and log the result, then close.
+    bench: Option<BenchState>,
+}
+
+struct BenchState {
+    url: String,
+    /// 0 = waiting for the page load to finish, 1 = started/polling, 2 = recorded.
+    phase: u8,
+    started: std::time::Instant,
+    last_poll: std::time::Instant,
+    start_sent: bool,
 }
 
 impl App {
@@ -243,6 +400,7 @@ impl App {
         session: SessionFile,
         initial_input: Option<String>,
     ) -> Result<Self, String> {
+        bench_log_root(&paths.root, &format!("app_new_start_ms={}", util::ms_since_start()));
         let win_hwnd = window.hwnd() as isize;
         let scale = window.scale_factor().max(0.5);
         let phys = window.inner_size();
@@ -250,19 +408,31 @@ impl App {
         let h = (phys.height as f64 / scale).max(240.0);
 
         let (webview_version, webview_major) = platform::detect_webview_version();
+        bench_log_root(&paths.root, &format!("webview_detected_ms={}", util::ms_since_start()));
         let ua_major = if webview_major >= 100 { webview_major } else { 124 };
         let user_agent = format!(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ua_major}.0.0.0 Safari/537.36"
         );
 
+        // Extensions are only loaded when at least one is installed.
+        let extensions = migration::list_extensions(&paths.extensions, &paths.extensions_disabled);
+        let extensions_enabled = !extensions.is_empty();
+        bench_log_root(&paths.root, &format!("ext_list_ms={}", util::ms_since_start()));
+
         let mut web_ctx = WebContext::new(Some(paths.webview.clone()));
-        let adblock = Arc::new(adblock::Adblock::new(&paths.root));
+        bench_log_root(&paths.root, &format!("webctx_ms={}", util::ms_since_start()));
+        // Build the ad-block engine on a worker thread while the chrome WebView starts.
+        // The engine build reads and compiles the big filter lists; it should not delay startup.
+        let adblock_build = {
+            let root = paths.root.clone();
+            std::thread::spawn(move || adblock::Adblock::new(&root))
+        };
 
         let chrome_proxy = proxy.clone();
         let before = platform::child_hwnds(win_hwnd);
         let chrome = WebViewBuilder::new_with_web_context(&mut web_ctx)
             .with_html(chrome_html())
-            .with_browser_extensions_enabled(true)
+            .with_browser_extensions_enabled(extensions_enabled)
             .with_extensions_path(paths.extensions.clone())
             .with_bounds(full_rect(w, h))
             .with_visible(true)
@@ -286,8 +456,16 @@ impl App {
         let chrome_hwnd = platform::new_child_hwnd(win_hwnd, &before).unwrap_or(0);
         // Ask WebView2 for a genuinely transparent background so overlays can float above pages.
         let _ = chrome.set_background_color((0, 0, 0, 0));
+        bench_log_root(&paths.root, &format!("chrome_built_ms={}", util::ms_since_start()));
+        let adblock = Arc::new(
+            adblock_build
+                .join()
+                .unwrap_or_else(|_| adblock::Adblock::new(&paths.root)),
+        );
+        bench_log_root(&paths.root, &format!("adblock_ready_ms={}", util::ms_since_start()));
 
         history.sort_by(|a, b| b.last_visit.cmp(&a.last_visit));
+        bench_log_root(&paths.root, &format!("history_sorted_ms={}", util::ms_since_start()));
         let next_bookmark_id = bookmarks
             .iter()
             .map(|b| b.id)
@@ -305,13 +483,9 @@ impl App {
 
         let allow_media = Arc::new(AtomicBool::new(state.settings.allow_media_permissions));
         let parallel_dl = Arc::new(AtomicBool::new(state.settings.flags.parallel_downloads));
-        let dl_native_ok = Arc::new(Mutex::new(HashSet::new()));
-        let dl_native_running = Arc::new(Mutex::new(HashSet::new()));
-        let dl_cancelled = Arc::new(Mutex::new(HashSet::new()));
         let adblock_enabled = Arc::new(AtomicBool::new(
             state.settings.shields_enabled && state.settings.adblock_enabled,
         ));
-        let extensions = migration::list_extensions(&paths.extensions, &paths.extensions_disabled);
         let adblock_sites = Arc::new(RwLock::new(
             state
                 .adblock_disabled_sites
@@ -336,16 +510,19 @@ impl App {
             bookmarks,
             history,
             history_lower: Vec::new(),
+            history_indexed: false,
             top_sites: Vec::new(),
             credentials,
             vault_error,
             chrome,
             chrome_hwnd,
-            chrome_visible: true,
             web_ctx,
             proxy,
             tabs: Vec::new(),
             active: 0,
+            mru: Vec::new(),
+            suggest_cache_in: String::new(),
+            suggest_cache_out: Vec::new(),
             next_tab_id: 1,
             next_bookmark_id,
             overlay_rects: Vec::new(),
@@ -360,10 +537,6 @@ impl App {
             allow_media,
             shields_strip,
             parallel_dl,
-            fs_notice_tab: None,
-            dl_native_ok,
-            dl_native_running,
-            dl_cancelled,
             adblock,
             adblock_enabled,
             extensions,
@@ -378,16 +551,70 @@ impl App {
             pending_toasts: Vec::new(),
             last_maximized: false,
             last_fullscreen: false,
-            fs_was_maximized: false,
-            fs_remaximize: false,
+            minimized: false,
+            next_tick: std::time::Instant::now() + std::time::Duration::from_secs(20),
+            history_dirty: false,
+            history_due: std::time::Instant::now(),
+            top_sites_dirty: false,
+            top_sites_due: std::time::Instant::now(),
+            pending_titles: Vec::new(),
+            title_dirty: false,
+            title_due: std::time::Instant::now(),
+            session_dirty: false,
+            session_due: std::time::Instant::now(),
+            last_session: Vec::new(),
+            last_state_json: Vec::new(),
+            zoom_dirty: false,
+            zoom_due: std::time::Instant::now(),
+            last_shield_count: 0,
+            video_fs: false,
+            close_arm: None,
+            extensions_enabled,
             should_exit: false,
+            prefetch: None,
+            prefetch_last_start: std::time::Instant::now(),
+            bench: std::env::var("RAVE_BENCH_URL")
+                .ok()
+                .filter(|u| !u.trim().is_empty())
+                .map(|u| BenchState {
+                    url: u.trim().to_string(),
+                    phase: 0,
+                    started: std::time::Instant::now(),
+                    last_poll: std::time::Instant::now(),
+                    start_sent: false,
+                }),
         };
         if app.adblock.is_stale() {
             app.adblock.spawn_refresh();
         }
-        app.reindex_history();
-        app.restore_tabs(session, initial_input);
+        // History search index (and the top-sites grid) is built lazily on first
+        // use instead of here: the O(history) work no longer sits on the startup
+        // path before the window is shown.
+        app.show_window();
+        if app.bench.is_some() {
+            // Benchmark mode: skip session restore and load the benchmark URL directly.
+            let bench_url = app.bench.as_ref().unwrap().url.clone();
+            let id = app.alloc_tab_id();
+            let tab = app.make_web_tab(id, bench_url, false, None, 1.0);
+            app.tabs.push(tab);
+            app.active = 0;
+            app.bench_log(&format!("bench_tab_ms={}", util::ms_since_start()));
+            if let Err(e) = app.ensure_webview(0) {
+                app.bench_log(&format!("bench_webview_err={e}"));
+            }
+            app.bench_log(&format!("bench_ensure_ms={}", util::ms_since_start()));
+            app.apply_layout_state();
+            app.bench_log(&format!("bench_layout_ms={}", util::ms_since_start()));
+        } else {
+            app.restore_tabs(session, initial_input);
+        }
+        app.bench_log(&format!("app_new_done_ms={}", util::ms_since_start()));
         Ok(app)
+    }
+
+    /// Append a timing line to <data>/bench.log when RAVE_BENCH is set.
+    fn bench_log(&self, msg: &str) {
+        bench_log_root(&self.paths.root, msg);
     }
 
     fn restore_tabs(&mut self, session: SessionFile, initial_input: Option<String>) {
@@ -406,7 +633,7 @@ impl App {
                 }
                 Some(ResolvedInput::Url(url)) => {
                     let id = self.alloc_tab_id();
-                    built.push(self.make_web_tab(id, url, false, None));
+                    built.push(self.make_web_tab(id, url, false, None, 1.0));
                 }
                 None => {}
             }
@@ -432,6 +659,7 @@ impl App {
                         st.url,
                         false,
                         if st.title.trim().is_empty() { None } else { Some(st.title) },
+                        st.zoom,
                     ));
                     restored_count += 1;
                     if i == session_active {
@@ -485,7 +713,7 @@ impl App {
         id
     }
 
-    fn make_web_tab(&self, id: u64, url: String, incognito: bool, title: Option<String>) -> Tab {
+    fn make_web_tab(&self, id: u64, url: String, incognito: bool, title: Option<String>, zoom: f64) -> Tab {
         let title = title.unwrap_or_else(|| title_for_url(&url));
         Tab {
             id,
@@ -504,6 +732,7 @@ impl App {
             blocked: Arc::new(AtomicU32::new(0)),
             last_active: std::time::Instant::now(),
             sleeping: false,
+            zoom: zoom.clamp(0.25, 5.0),
         }
     }
 
@@ -526,11 +755,22 @@ impl App {
     }
 
     fn chrome_height_logical(&self) -> f64 {
+        if self.video_fs {
+            // Immersive video: no chrome at all — the content fills the window.
+            return 0.0;
+        }
         TITLEBAR_H + TOOLBAR_H + if self.state.settings.bookmark_bar_visible { BOOKMARKS_H } else { 0.0 }
     }
 
     pub fn on_window_resized(&mut self) {
+        let was_minimized = self.minimized;
+        self.minimized = self.window.is_minimized();
         self.relayout();
+        // Hand unused pages back to Windows when the window is minimized: the
+        // engine is idle anyway, and this keeps Rave a good citizen on RAM.
+        if self.minimized && !was_minimized {
+            platform::trim_working_set();
+        }
         let maximized = self.window.is_maximized();
         let fullscreen = self.window.fullscreen().is_some();
         if maximized != self.last_maximized || fullscreen != self.last_fullscreen {
@@ -560,7 +800,6 @@ impl App {
         let chrome_h = self.chrome_height_logical();
         let active = self.active;
         let chrome_hwnd = self.chrome_hwnd;
-        let fullscreen = self.window.fullscreen().is_some();
 
         let active_is_web_view = self
             .tabs
@@ -571,7 +810,9 @@ impl App {
         // Show only the active tab's WebView; keep all others hidden.
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if let Some(wv) = &tab.webview {
-                let want = i == active && active_is_web_view;
+                // Minimized: hide the view and set the low memory target, so the engine
+                // stops drawing and runs in its low-activity state.
+                let want = i == active && active_is_web_view && !self.minimized;
                 if tab.webview_visible != want {
                     let _ = wv.set_visible(want);
                     // Hidden tabs keep running but tell Chromium to use less memory.
@@ -585,36 +826,23 @@ impl App {
 
         if !active_is_web_view {
             // Internal page: chrome owns the whole window.
-            self.set_fs_hint(None);
-            self.show_chrome();
             platform::set_window_region(chrome_hwnd, None);
             platform::raise_window(chrome_hwnd);
             return;
         }
 
-        if fullscreen {
-            // Full screen shows the page alone: no browser UI, page fills the window.
-            self.hide_chrome();
-            platform::set_window_region(chrome_hwnd, None);
-            let active_hwnd;
-            let active_id;
-            match self.tabs.get_mut(active) {
-                Some(tab) => {
-                    if let Some(wv) = &tab.webview {
-                        let _ = wv.set_bounds(full_rect(w, h));
-                    }
-                    active_hwnd = tab.webview_hwnd;
-                    active_id = tab.id;
+        // Immersive video mode: hide the chrome window completely so only the
+        // video (content WebView) is visible.
+        if self.video_fs {
+            platform::set_window_region(chrome_hwnd, Some(&[]));
+            if let Some(tab) = self.tabs.get_mut(active) {
+                if let Some(wv) = &tab.webview {
+                    let _ = wv.set_bounds(full_rect(w, h));
                 }
-                None => return,
-            };
-            platform::raise_window(active_hwnd);
-            // Show the 3 second "Press Esc to exit full screen" hint on this page.
-            self.set_fs_hint(Some(active_id));
+            }
+            platform::raise_window(self.tabs[active].webview_hwnd);
             return;
         }
-        self.set_fs_hint(None);
-        self.show_chrome();
 
         // Active content WebView fills the area below the chrome.
         let active_hwnd;
@@ -646,77 +874,11 @@ impl App {
             }
         }
         platform::set_window_region(chrome_hwnd, Some(&rects));
-        // Chrome stays above the page only where an overlay (menu, panel) is open.
         if self.overlay_rects.is_empty() {
             platform::raise_window(active_hwnd);
         } else {
             platform::raise_window(chrome_hwnd);
         }
-    }
-
-    fn show_chrome(&mut self) {
-        if !self.chrome_visible {
-            let _ = self.chrome.set_visible(true);
-            self.chrome_visible = true;
-        }
-    }
-
-    fn hide_chrome(&mut self) {
-        if self.chrome_visible {
-            let _ = self.chrome.set_visible(false);
-            self.chrome_visible = false;
-        }
-    }
-
-    /// Arm or clear the full screen hint on a content page. The page inject script
-    /// shows the hint for 3 seconds and turns Esc into "exit full screen".
-    fn set_fs_hint(&mut self, tab_id: Option<u64>) {
-        if self.fs_notice_tab == tab_id {
-            return;
-        }
-        if let Some(old) = self.fs_notice_tab.take() {
-            if let Some(idx) = self.tab_index(old) {
-                if let Some(wv) = self.tabs[idx].webview.as_ref() {
-                    let _ = wv.evaluate_script(
-                        "(function(){try{if(window.__raveFsHint)window.__raveFsHint(false);}catch(e){}return 0;})();",
-                    );
-                }
-            }
-        }
-        if let Some(id) = tab_id {
-            if let Some(idx) = self.tab_index(id) {
-                if let Some(wv) = self.tabs[idx].webview.as_ref() {
-                    let _ = wv.evaluate_script(
-                        "(function(){try{if(window.__raveFsHint)window.__raveFsHint(true);}catch(e){}return 0;})();",
-                    );
-                    self.fs_notice_tab = Some(id);
-                }
-            }
-        }
-    }
-
-    /// Toggle fullscreen mode and keep the chrome layout in sync with it.
-    fn toggle_fullscreen(&mut self) {
-        if self.window.fullscreen().is_some() {
-            self.window.set_fullscreen(None);
-            // Tao restores a window that was maximized before fullscreen as a
-            // full-screen "maximized" window that covers the taskbar. Maximize it
-            // again after the restore so it goes back to the normal maximized size.
-            self.fs_remaximize = self.fs_was_maximized;
-        } else {
-            self.fs_was_maximized = self.window.is_maximized();
-            self.fs_remaximize = false;
-            self.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-        }
-        self.last_fullscreen = self.window.fullscreen().is_some();
-        self.relayout();
-        self.push_state();
-        // The window resize arrives asynchronously: lay out again once it is done.
-        let proxy = self.proxy.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(180));
-            let _ = proxy.send_event(UserEvent::Relayout);
-        });
     }
 
     // ---------------------------------------------------------------- Memory Saver
@@ -739,25 +901,110 @@ impl App {
             if tab.last_active.elapsed().as_secs() < self.state.settings.flags.memory_saver_minutes.max(1) as u64 * 60 {
                 continue;
             }
-            if let Some(wv) = tab.webview.take() {
-                let _ = wv.set_visible(false);
-                drop(wv);
-            }
-            tab.webview_hwnd = 0;
-            tab.webview_visible = false;
-            tab.pending_url = Some(tab.url.clone());
-            tab.loading = false;
-            tab.can_back = false;
-            tab.can_forward = false;
-            tab.sleeping = true;
+            self.force_sleep_tab(i);
             changed = true;
         }
         if changed {
             self.apply_layout_state();
             self.push_state();
+            // Give unused pages of the Rave process itself back to Windows. Only after a
+            // tab really went to sleep: trimming on every tick would push out hot pages
+            // and cause page faults later.
+            platform::trim_working_set();
         }
-        // Give unused pages of the Rave process itself back to Windows.
-        platform::trim_working_set();
+    }
+
+    // ---------------------------------------------------------------- timer work
+
+    /// Time until the event loop must wake for Memory Saver, updates or a pending save.
+    pub fn time_until_next_wake(&self) -> std::time::Duration {
+        let now = std::time::Instant::now();
+        let mut wait = self.next_tick.saturating_duration_since(now);
+        if self.history_dirty {
+            let due = self.history_due.saturating_duration_since(now);
+            if due < wait {
+                wait = due;
+            }
+        }
+        if self.top_sites_dirty {
+            let due = self.top_sites_due.saturating_duration_since(now);
+            if due < wait {
+                wait = due;
+            }
+        }
+        if self.title_dirty {
+            let due = self.title_due.saturating_duration_since(now);
+            if due < wait {
+                wait = due;
+            }
+        }
+        if self.session_dirty {
+            let due = self.session_due.saturating_duration_since(now);
+            if due < wait {
+                wait = due;
+            }
+        }
+        if self.zoom_dirty {
+            let due = self.zoom_due.saturating_duration_since(now);
+            if due < wait {
+                wait = due;
+            }
+        }
+        wait.max(std::time::Duration::from_millis(10))
+    }
+
+    /// Called by the event loop when its timer fires.
+    pub fn on_timer(&mut self) {
+        let now = std::time::Instant::now();
+        if now >= self.next_tick {
+            self.next_tick = now + std::time::Duration::from_secs(20);
+            self.memory_saver_tick();
+            self.update_tick();
+            // Report the active page's ad-block counter to the UI whenever it changes,
+            // so the shields badge stays live while pages load.
+            let count = match self.tabs.get(self.active) {
+                Some(t) if matches!(t.mode, TabMode::Web) => t.blocked.load(Ordering::Relaxed),
+                _ => 0,
+            };
+            if count != self.last_shield_count {
+                self.last_shield_count = count;
+                self.push_event(json!({"type": "shields:count", "count": count}));
+            }
+        }
+        if self.history_dirty && now >= self.history_due {
+            self.history_dirty = false;
+            let _ = store::save_history(&self.paths, &self.history);
+        }
+        if self.top_sites_dirty && now >= self.top_sites_due {
+            self.top_sites_dirty = false;
+            self.rebuild_top_sites();
+        }
+        if self.title_dirty && now >= self.title_due {
+            self.flush_titles();
+        }
+        if self.session_dirty && now >= self.session_due {
+            self.session_dirty = false;
+            self.save_session();
+        }
+        if self.zoom_dirty && now >= self.zoom_due {
+            self.zoom_dirty = false;
+            let _ = store::save_state(&self.paths, &self.state);
+        }
+    }
+
+    /// Mark history as changed. The file is written once, shortly after the burst of
+    /// page-load events that changed it, instead of on every title change.
+    fn mark_history_dirty(&mut self) {
+        self.history_dirty = true;
+        self.history_due = std::time::Instant::now() + std::time::Duration::from_millis(400);
+    }
+
+    /// Mark the session file as changed. It is serialized and written once on the
+    /// timer, after the burst of navigation/title events has settled, instead of on
+    /// every event. shutdown() still writes it immediately.
+    fn mark_session_dirty(&mut self) {
+        self.session_dirty = true;
+        self.session_due = std::time::Instant::now() + std::time::Duration::from_millis(250);
     }
 
     // ---------------------------------------------------------------- updates
@@ -854,7 +1101,7 @@ impl App {
         }
         if added > 0 {
             self.toast(format!("Restored {added} tab{}", if added == 1 { "" } else { "s" }));
-            self.save_session();
+            self.mark_session_dirty();
             self.push_state();
         }
     }
@@ -894,22 +1141,20 @@ impl App {
         let strip_enabled = self.shields_strip.clone();
         let allow_media = self.allow_media.clone();
         let parallel_dl = self.parallel_dl.clone();
-        let dl_native_ok = self.dl_native_ok.clone();
-        let dl_native_running = self.dl_native_running.clone();
-        let dl_cancelled = self.dl_cancelled.clone();
         let strip_nav = strip_attempts;
         let adblock = self.adblock.clone();
         let adblock_enabled = self.adblock_enabled.clone();
         let adblock_sites = self.adblock_sites.clone();
         let extensions_dir = self.paths.extensions.clone();
         let blocked_counter = blocked.clone();
+        let extensions_enabled = self.extensions_enabled;
 
         let builder = WebViewBuilder::new_with_web_context(&mut self.web_ctx)
             .with_url(url)
             .with_user_agent(&ua)
             .with_additional_browser_args(browser_args())
             .with_browser_accelerator_keys(false)
-            .with_browser_extensions_enabled(true)
+            .with_browser_extensions_enabled(extensions_enabled)
             .with_extensions_path(extensions_dir)
             .with_clipboard(true)
             .with_devtools(true)
@@ -922,10 +1167,22 @@ impl App {
                     return true;
                 }
                 // Per-site switch: leave this site's requests alone when the user turned
-                // the ad blocker off for it.
-                if let Some(site) = referer.and_then(|r| Url::parse(r).ok()).and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase())) {
-                    if adblock_sites.read().map(|s| s.contains(&site)).unwrap_or(false) {
-                        return true;
+                // the ad blocker off for it. No URL parse and no allocation here: this
+                // runs for every network request of every page.
+                if let Some(r) = referer {
+                    if let Ok(sites) = adblock_sites.read() {
+                        if !sites.is_empty() {
+                            let host = referer_host(r);
+                            let off = !host.is_empty()
+                                && if host.bytes().any(|b| b.is_ascii_uppercase()) {
+                                    sites.contains(&host.to_ascii_lowercase())
+                                } else {
+                                    sites.contains(host)
+                                };
+                            if off {
+                                return true;
+                            }
+                        }
                     }
                 }
                 if adblock.should_block(uri, referer, method) {
@@ -1023,25 +1280,11 @@ impl App {
                 };
                 let (final_name, final_path) = unique_download_path(&downloads_dir, &name);
                 let is_http_url = dl_url.starts_with("http://") || dl_url.starts_with("https://");
-                // Fallback after a failed parallel attempt: let WebView2 download it
-                // with the page's cookies and browser headers.
-                let webview_fallback = dl_native_ok
-                    .lock()
-                    .map(|mut s| s.remove(&dl_url))
-                    .unwrap_or(false);
-                if webview_fallback {
-                    *path = final_path;
-                    if let Ok(mut s) = dl_native_running.lock() {
-                        s.insert(dl_url);
-                    }
-                    return true;
-                }
                 if !is_http_url || !parallel_dl.load(Ordering::Relaxed) {
                     // blob:, data: and similar links stay with WebView2. HTTP(S) links
                     // also stay with WebView2 when the parallel downloads flag is off.
                     *path = final_path.clone();
                     let _ = dl_start_proxy.send_event(UserEvent::DownloadStarted {
-                        tab_id,
                         url: dl_url,
                         filename: final_name,
                         path: final_path.to_string_lossy().to_string(),
@@ -1050,11 +1293,7 @@ impl App {
                 }
                 // Cancel WebView2's single-stream download and start Rave's
                 // parallel downloader (up to 32 Range connections).
-                if let Ok(mut s) = dl_cancelled.lock() {
-                    s.insert(dl_url.clone());
-                }
                 let _ = dl_start_proxy.send_event(UserEvent::DownloadStarted {
-                    tab_id,
                     url: dl_url,
                     filename: final_name,
                     path: final_path.to_string_lossy().to_string(),
@@ -1093,9 +1332,28 @@ impl App {
         let incognito = tab.incognito;
         let attempts = tab.strip_attempts.clone();
         let blocked = tab.blocked.clone();
+        // Background prefetch handoff: if a hidden WebView for this exact URL is
+        // already loaded/parsing, adopt it instead of building a fresh one.
+        if !incognito {
+            if let Some((wv, hwnd)) = self.take_prefetch(&url) {
+                let _ = wv.set_memory_usage_level(MemoryUsageLevel::Normal);
+                let zoom = self.tabs[idx].zoom;
+                let _ = wv.zoom(zoom);
+                if let Some(t) = self.tabs.get_mut(idx) {
+                    t.webview = Some(wv);
+                    t.webview_hwnd = hwnd;
+                    t.pending_url = None;
+                    t.loading = true;
+                    t.sleeping = false;
+                }
+                return Ok(());
+            }
+        }
         let (webview, hwnd) = self.create_content_webview(tab_id, &url, incognito, attempts, blocked)?;
         // Start hidden WebViews at the low memory target; the active tab is raised to Normal in layout.
         let _ = webview.set_memory_usage_level(MemoryUsageLevel::Low);
+        let zoom = self.tabs[idx].zoom;
+        let _ = webview.zoom(zoom);
         if let Some(tab) = self.tabs.get_mut(idx) {
             tab.webview = Some(webview);
             tab.webview_hwnd = hwnd;
@@ -1106,14 +1364,130 @@ impl App {
         Ok(())
     }
 
+    /// Start prefetching `url` in a hidden, low-memory WebView unless it was done
+    /// moments ago or the page is already on screen in the active tab.
+    fn start_prefetch(&mut self, url: &str) {
+        if !is_web_loadable(url) || url.eq_ignore_ascii_case("about:blank") {
+            return;
+        }
+        if self.prefetch_last_start.elapsed() < std::time::Duration::from_secs(2) {
+            return;
+        }
+        let url = url.to_string();
+        if let Some(pf) = &self.prefetch {
+            if pf.url == url {
+                return;
+            }
+        }
+        if let Some(tab) = self.tabs.get(self.active) {
+            if tab.webview.is_some() && tab.url == url {
+                return;
+            }
+        }
+        self.prefetch_last_start = std::time::Instant::now();
+        // Drop any older candidate first so at most one hidden WebView exists.
+        self.prefetch = None;
+        let attempts = Arc::new(AtomicU32::new(0));
+        let blocked = Arc::new(AtomicU32::new(0));
+        match self.create_content_webview(PREFETCH_TAB_ID, &url, false, attempts, blocked) {
+            Ok((wv, hwnd)) => {
+                let _ = wv.set_memory_usage_level(MemoryUsageLevel::Low);
+                self.prefetch = Some(Prefetch {
+                    url,
+                    webview: wv,
+                    hwnd,
+                });
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// If the hidden prefetch WebView matches `url`, take it out and return it
+    /// (plus its child hwnd) for direct use by the tab.
+    fn take_prefetch(&mut self, url: &str) -> Option<(WebView, isize)> {
+        let pf = self.prefetch.take()?;
+        let stripped = if self.strip_on() {
+            url_utils::strip_tracking_params(url)
+        } else {
+            url.to_string()
+        };
+        let target = if self.strip_on() {
+            url_utils::strip_tracking_params(&pf.url)
+        } else {
+            pf.url
+        };
+        if target == stripped || target.trim_end_matches('/') == stripped.trim_end_matches('/') {
+            Some((pf.webview, pf.hwnd))
+        } else {
+            None
+        }
+    }
+
     // ---------------------------------------------------------------- tabs
 
     fn tab_index(&self, id: u64) -> Option<usize> {
         self.tabs.iter().position(|t| t.id == id)
     }
 
+    /// Mark the active tab as most-recently-used and drop ids of tabs that no
+    /// longer exist. Cheap (tab counts are small) and idempotent.
+    fn touch_mru(&mut self) {
+        let active_id = self.tabs.get(self.active).map(|t| t.id);
+        self.mru.retain(|id| self.tabs.iter().any(|t| t.id == *id));
+        if let Some(id) = active_id {
+            if self.mru.first() != Some(&id) {
+                self.mru.retain(|t| *t != id);
+                self.mru.insert(0, id);
+            }
+        }
+    }
+
+    /// Next/previous tab index in most-recently-used order (Chrome/Edge style
+    /// Ctrl+Tab cycling). Falls back to visual order when the MRU list is empty
+    /// or stale.
+    fn cycle_mru(&self, forward: bool) -> Option<usize> {
+        let active_id = self.tabs.get(self.active).map(|t| t.id)?;
+        let n = self.mru.len();
+        for slot in 0..n {
+            let id = if forward { self.mru[slot] } else { self.mru[n - 1 - slot] };
+            if id != active_id {
+                if let Some(idx) = self.tab_index(id) {
+                    return Some(idx);
+                }
+            }
+        }
+        if self.tabs.len() < 2 {
+            return None;
+        }
+        let delta = if forward { 1 } else { self.tabs.len() - 1 };
+        Some((self.active + delta) % self.tabs.len())
+    }
+
+    /// Put a tab to sleep immediately: drop its WebView, remember the URL so a
+    /// later visit reloads it, and mark the tab state for the UI.
+    fn force_sleep_tab(&mut self, idx: usize) {
+        let tab = &mut self.tabs[idx];
+        if tab.sleeping || tab.webview.is_none() {
+            return;
+        }
+        if let Some(wv) = tab.webview.take() {
+            let _ = wv.set_visible(false);
+            drop(wv);
+        }
+        tab.webview_hwnd = 0;
+        tab.webview_visible = false;
+        tab.pending_url = Some(tab.url.clone());
+        tab.loading = false;
+        tab.can_back = false;
+        tab.can_forward = false;
+        tab.sleeping = true;
+    }
+
     fn after_activate(&mut self, focus_content: bool, focus_omnibox: bool) {
         self.overlay_rects.clear();
+        // A newly shown tab is never in immersive video mode yet; clear any
+        // stale flag so the chrome always comes back with the tab switch.
+        self.video_fs = false;
         if self.tabs.is_empty() {
             return;
         }
@@ -1131,6 +1505,7 @@ impl App {
             tab.last_active = std::time::Instant::now();
             tab.sleeping = false;
         }
+        self.touch_mru();
         self.apply_layout_state();
         let has_view = self.tabs.get(idx).map(|t| t.webview.is_some()).unwrap_or(false);
         if has_view && focus_content {
@@ -1140,7 +1515,7 @@ impl App {
         } else {
             let _ = self.chrome.focus();
         }
-        self.save_session();
+        self.mark_session_dirty();
         self.push_state();
         if focus_omnibox {
             self.push_event(json!({"type": "focus-omnibox"}));
@@ -1184,7 +1559,7 @@ impl App {
             if at <= self.active {
                 self.active += 1;
             }
-            self.save_session();
+            self.mark_session_dirty();
             self.push_state();
         }
         at
@@ -1203,7 +1578,9 @@ impl App {
             url
         };
         let id = self.alloc_tab_id();
-        let tab = self.make_web_tab(id, url, incognito, None);
+        // Remembered per-site zoom: a site the user once zoomed opens at that level.
+        let zoom = self.remembered_zoom(&url);
+        let tab = self.make_web_tab(id, url, incognito, None, zoom);
         let at = at.unwrap_or(self.active + 1).min(self.tabs.len());
         self.tabs.insert(at, tab);
         if activate {
@@ -1213,7 +1590,7 @@ impl App {
             if at <= self.active {
                 self.active += 1;
             }
-            self.save_session();
+            self.mark_session_dirty();
             self.push_state();
         }
         at
@@ -1249,10 +1626,32 @@ impl App {
         self.open_internal_tab("newtab", incognito, Some(at), true, focus_omnibox);
     }
 
-    fn close_tab(&mut self, id: u64) {
+    fn close_tab(&mut self, id: u64, force: bool) {
         let Some(idx) = self.tab_index(id) else {
             return;
         };
+        // Optional two-step confirmation for web tabs (confirm_close flag): the first
+        // press arms this tab, the second press within 5 s closes it. Bulk actions
+        // (close others / to the right) always pass force = true.
+        if self.state.settings.flags.confirm_close && !force {
+            let confirmable = matches!(self.tabs[idx].mode, TabMode::Web) && !self.tabs[idx].url.is_empty();
+            if confirmable {
+                let armed = matches!(self.close_arm, Some((a, at))
+                    if a == id && at.elapsed() < std::time::Duration::from_secs(5));
+                if !armed {
+                    self.close_arm = Some((id, std::time::Instant::now()));
+                    let title = self.tabs[idx].title.clone();
+                    let shown = if title.trim().is_empty() {
+                        self.tabs[idx].url.clone()
+                    } else {
+                        title
+                    };
+                    self.toast(format!("Press Close again to close “{shown}”"));
+                    return;
+                }
+                self.close_arm = None;
+            }
+        }
         if self.tabs.len() == 1 {
             // Never leave the window without a tab: replace the last one with a clean New Tab.
             let incognito = self.tabs[0].incognito;
@@ -1270,6 +1669,7 @@ impl App {
                 url: tab.url.clone(),
                 title: tab.title.clone(),
                 closed_at: util::now_unix(),
+                pos: Some(idx),
             });
             let len = self.state.closed_tabs.len();
             if len > 25 {
@@ -1293,7 +1693,7 @@ impl App {
             if idx < self.active {
                 self.active -= 1;
             }
-            self.save_session();
+            self.mark_session_dirty();
             self.push_state();
         }
     }
@@ -1305,7 +1705,10 @@ impl App {
         };
         let _ = store::save_state(&self.paths, &self.state);
         if is_web_loadable(&closed.url) {
-            self.open_web_tab(closed.url, false, Some(self.active + 1), true);
+            // Reopen at the position the tab used to occupy when that still makes
+            // sense; otherwise fall back to right next to the current tab.
+            let at = closed.pos.map(|p| p.min(self.tabs.len())).unwrap_or(self.active + 1);
+            self.open_web_tab(closed.url, false, Some(at), true);
         }
     }
 
@@ -1366,7 +1769,7 @@ impl App {
                 self.overlay_rects.clear();
                 self.apply_layout_state();
                 let _ = self.chrome.focus();
-                self.save_session();
+                self.mark_session_dirty();
                 self.push_state();
             }
             Some(TabMode::Web) => {
@@ -1386,7 +1789,12 @@ impl App {
         let strip = self.strip_on();
         match url_utils::resolve_input(text, &engine, strip) {
             Some(ResolvedInput::Internal(view)) => self.navigate_internal(&view),
-            Some(ResolvedInput::Url(url)) => self.navigate_url(url),
+            Some(ResolvedInput::Url(url)) => {
+                // Typing in the address bar: warm this URL in a hidden WebView so
+                // pressing Enter later can hand it straight to the tab.
+                self.start_prefetch(&url);
+                self.navigate_url(url);
+            }
             None => {}
         }
     }
@@ -1417,6 +1825,7 @@ impl App {
             self.navigate_input(&url);
             return;
         }
+        let remembered = self.remembered_zoom(&url);
         let idx = self.active;
         let Some(tab_mode) = self.tabs.get(idx).map(|t| t.mode.clone()) else {
             return;
@@ -1436,11 +1845,16 @@ impl App {
                     tab.webview_hwnd = 0;
                     tab.webview_visible = false;
                     tab.strip_attempts = Arc::new(AtomicU32::new(0));
+                    tab.zoom = remembered;
                 }
                 self.overlay_rects.clear();
                 if let Err(e) = self.ensure_webview(idx) {
                     self.toast(format!("Rave could not open this page: {e}"));
                     self.to_internal_fallback(idx);
+                } else if remembered != 1.0 {
+                    if let Some(wv) = self.tabs[idx].webview.as_ref() {
+                        let _ = wv.zoom(remembered);
+                    }
                 }
                 self.apply_layout_state();
                 if let Some(wv) = self.tabs[idx].webview.as_ref() {
@@ -1448,27 +1862,46 @@ impl App {
                 } else {
                     let _ = self.chrome.focus();
                 }
-                self.save_session();
+                self.mark_session_dirty();
                 self.push_state();
             }
             TabMode::Web => {
+                let zoom_changed = remembered != 1.0 && self.tabs[idx].zoom != remembered;
                 {
                     let tab = &mut self.tabs[idx];
                     tab.url = url.clone();
                     tab.title = title_for_url(&url);
                     tab.loading = true;
+                    if zoom_changed {
+                        tab.zoom = remembered;
+                    }
                     if tab.webview.is_none() {
                         tab.pending_url = Some(url.clone());
-                    } else if let Some(wv) = &tab.webview {
-                        if let Err(e) = wv.load_url(&url) {
-                            self.toast(format!("Could not load that address: {e}"));
-                        }
                     }
+                }
+                if zoom_changed {
+                    self.mark_session_dirty();
+                }
+                let mut load_err: Option<String> = None;
+                if let Some(wv) = self.tabs[idx].webview.as_ref() {
+                    if let Err(e) = wv.load_url(&url) {
+                        load_err = Some(e.to_string());
+                    }
+                    if remembered != 1.0 {
+                        let _ = wv.zoom(remembered);
+                    }
+                }
+                if let Some(e) = load_err {
+                    self.toast(format!("Could not load that address: {e}"));
                 }
                 if self.tabs[idx].webview.is_none() {
                     if let Err(e) = self.ensure_webview(idx) {
                         self.toast(format!("Rave could not open this page: {e}"));
                         self.to_internal_fallback(idx);
+                    } else if remembered != 1.0 {
+                        if let Some(wv) = self.tabs[idx].webview.as_ref() {
+                            let _ = wv.zoom(remembered);
+                        }
                     }
                 }
                 self.overlay_rects.clear();
@@ -1476,9 +1909,25 @@ impl App {
                 if let Some(wv) = self.tabs[idx].webview.as_ref() {
                     let _ = wv.focus();
                 }
-                self.save_session();
+                self.mark_session_dirty();
                 self.push_state();
             }
+        }
+    }
+
+    /// Zoom level the user last set for this URL's site, or 1.0 when unknown or when
+    /// the remember-zoom flag is off.
+    fn remembered_zoom(&self, url: &str) -> f64 {
+        if !self.state.settings.flags.remember_zoom {
+            return 1.0;
+        }
+        let host = url_utils::host_of(url);
+        if host.is_empty() {
+            return 1.0;
+        }
+        match self.state.settings.zoom_sites.get(&host) {
+            Some(z) if z.is_finite() && *z > 0.0 => z.clamp(0.25, 5.0),
+            _ => 1.0,
         }
     }
 
@@ -1522,6 +1971,7 @@ impl App {
         if url.is_empty() || url.starts_with("data:") || url.starts_with("about:blank?") {
             return;
         }
+        self.bench_log(&format!("nav_started_ms={} {url}", util::ms_since_start()));
         let changed;
         {
             let tab = &mut self.tabs[idx];
@@ -1535,7 +1985,7 @@ impl App {
             tab.blocked.store(0, Ordering::Relaxed);
         }
         let _ = changed;
-        self.save_session();
+        self.mark_session_dirty();
         self.push_state();
     }
 
@@ -1568,60 +2018,98 @@ impl App {
                 history_url = Some(tab.url.clone());
                 history_title = tab.title.clone();
             }
-            if let Some(wv) = &tab.webview {
-                if allow_cosmetic {
-                    if let Some(js) = self.adblock.cosmetic_script(&tab.url) {
-                        let _ = wv.evaluate_script(&js);
-                    }
+        }
+        // Build the cosmetic ad-block script on a worker thread so the window stays
+        // responsive while the rules are matched.
+        if allow_cosmetic && self.tabs[idx].webview.is_some() {
+            let page_url = self.tabs[idx].url.clone();
+            let adblock = self.adblock.clone();
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                let script = adblock.cosmetic_script(&page_url);
+                if script.is_some() {
+                    let _ = proxy.send_event(UserEvent::CosmeticReady { tab_id, url: page_url, script });
                 }
-            }
+            });
         }
         if let Some(hurl) = history_url {
             self.record_history_visit(&hurl, &history_title, now);
-            let _ = store::save_history(&self.paths, &self.history);
+            self.mark_history_dirty();
         }
         let _ = url_changed;
-        // A new page in full screen needs the hint and Esc handler again.
-        if self.window.fullscreen().is_some() {
-            if let Some(id) = self.fs_notice_tab.take() {
-                self.set_fs_hint(Some(id));
-            }
-        }
-        self.save_session();
+        self.bench_log(&format!(
+            "nav_finished_ms={} {}",
+            util::ms_since_start(),
+            self.tabs[idx].url
+        ));
+        self.mark_session_dirty();
         self.push_state();
     }
 
     fn on_title_changed(&mut self, tab_id: u64, title: String) {
-        let Some(idx) = self.tab_index(tab_id) else {
-            return;
-        };
-        let (url, is_web, incognito) = {
-            let tab = &self.tabs[idx];
-            (tab.url.clone(), matches!(tab.mode, TabMode::Web), tab.incognito)
-        };
-        let clean = title.trim().to_string();
-        let placeholder = title_for_url(&url);
-        let new_title = if clean.is_empty() { placeholder.clone() } else { clean };
-        let changed = self.tabs[idx].title != new_title;
-        if !changed {
+        if self.tab_index(tab_id).is_none() {
             return;
         }
-        self.tabs[idx].title = new_title.clone();
-        if is_web && !incognito && is_http(&url) && new_title != placeholder {
-            let mut touched = false;
-            if let Some(entry) = self.history.iter_mut().find(|e| e.url == url) {
-                if entry.title != new_title && !new_title.trim().is_empty() {
-                    entry.title = new_title.clone();
-                    touched = true;
+        // Pages fire several document.title events while loading ("Loading…", the host,
+        // the real title). Buffer them and coalesce into one history/session/UI update on
+        // the timer instead of linearly scanning history and re-serializing the session
+        // file on every event.
+        if let Some(pos) = self.pending_titles.iter().position(|(id, _)| *id == tab_id) {
+            self.pending_titles[pos].1 = title;
+        } else {
+            self.pending_titles.push((tab_id, title));
+        }
+        self.title_dirty = true;
+        self.title_due = std::time::Instant::now() + std::time::Duration::from_millis(150);
+    }
+
+    /// Apply all buffered title events in one pass (called from on_timer).
+    fn flush_titles(&mut self) {
+        self.title_dirty = false;
+        let pending = std::mem::take(&mut self.pending_titles);
+        let mut ui_changed = false;
+        for (tab_id, title) in pending {
+            let Some(idx) = self.tab_index(tab_id) else {
+                continue;
+            };
+            let (url, is_web, incognito) = {
+                let tab = &self.tabs[idx];
+                (tab.url.clone(), matches!(tab.mode, TabMode::Web), tab.incognito)
+            };
+            let clean = title.trim().to_string();
+            let placeholder = title_for_url(&url);
+            let new_title = if clean.is_empty() { placeholder.clone() } else { clean };
+            if self.tabs[idx].title == new_title {
+                continue;
+            }
+            self.tabs[idx].title = new_title.clone();
+            if is_web && !incognito && is_http(&url) && new_title != placeholder {
+                self.ensure_history_indexed();
+                let mut touched = false;
+                if let Some(hi) = self.history.iter().position(|e| e.url == url) {
+                    if self.history[hi].title != new_title && !new_title.trim().is_empty() {
+                        self.history[hi].title = new_title.clone();
+                        // Update only this entry's search index instead of re-indexing the whole history.
+                        self.history_lower[hi].0 = new_title.to_lowercase();
+                        touched = true;
+                    }
+                }
+                if touched {
+                    for site in self.top_sites.iter_mut() {
+                        if site.url == url {
+                            site.title = new_title.clone();
+                            site.letter = util::letter_for(&new_title, &url);
+                        }
+                    }
+                    self.mark_history_dirty();
                 }
             }
-            if touched {
-                self.reindex_history();
-                let _ = store::save_history(&self.paths, &self.history);
-            }
+            ui_changed = true;
         }
-        self.save_session();
-        self.push_state();
+        if ui_changed {
+            self.mark_session_dirty();
+            self.push_state();
+        }
     }
 
     fn on_new_window_url(&mut self, from_tab: u64, raw: String) {
@@ -1658,12 +2146,12 @@ impl App {
             tab.url = url;
             tab.loading = true;
             tab.title = title_for_url(&tab.url);
-            self.save_session();
+            self.mark_session_dirty();
             self.push_state();
         }
     }
 
-    fn on_download_started(&mut self, tab_id: u64, url: String, filename: String, path: String) {
+    fn on_download_started(&mut self, url: String, filename: String, path: String) {
         let id = self.state.next_download_id.max(1000) + 1;
         self.state.next_download_id = id;
         self.state.downloads.push(DownloadEntry {
@@ -1700,11 +2188,9 @@ impl App {
             let dest = PathBuf::from(&path);
             let proxy = self.proxy.clone();
             let parts = self.state.settings.flags.download_parts.clamp(1, 32) as usize;
-            let ua = self.user_agent.clone();
             std::thread::spawn(move || {
-                let ok = platform::download_parallel(&url2, &dest, parts, &ua).is_ok();
+                let ok = platform::download_parallel(&url2, &dest, parts).is_ok();
                 let _ = proxy.send_event(UserEvent::ParallelDone {
-                    tab_id,
                     url: url2,
                     path: if ok { Some(dest.to_string_lossy().to_string()) } else { None },
                     success: ok,
@@ -1713,59 +2199,11 @@ impl App {
         }
     }
 
-    /// The parallel downloader failed (range blocked, sign-in cookie needed, link
-    /// expired and so on). Ask WebView2 to download the link natively so the file
-    /// still arrives the way any Chromium browser would fetch it.
-    fn download_fallback(&mut self, tab_id: u64, url: String) {
-        let mut target = self
-            .tab_index(tab_id)
-            .filter(|&i| matches!(self.tabs[i].mode, TabMode::Web) && self.tabs[i].webview.is_some());
-        if target.is_none() {
-            target = self
-                .tabs
-                .iter()
-                .position(|t| matches!(t.mode, TabMode::Web) && t.webview.is_some());
-        }
-        let Some(idx) = target else {
-            self.finish_download(url, None, false);
-            return;
-        };
-        if let Ok(mut s) = self.dl_native_ok.lock() {
-            s.insert(url.clone());
-        }
-        let js_url = serde_json::to_string(&url).unwrap_or_else(|_| "\"\"".to_string());
-        let js = format!(
-            "(function(){{try{{var f=document.createElement('iframe');f.style.display='none';f.src={js_url};(document.body||document.documentElement).appendChild(f);setTimeout(function(){{try{{f.remove();}}catch(e){{}}}},90000);}}catch(e){{}}return 0;}})();"
-        );
-        if let Some(wv) = self.tabs[idx].webview.as_ref() {
-            let _ = wv.evaluate_script(&js);
-        }
-        // If WebView2 never starts the fallback download, fail the entry instead of
-        // leaving it on "Downloading" forever.
-        let proxy = self.proxy.clone();
-        let url2 = url;
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            let _ = proxy.send_event(UserEvent::DownloadFallbackTimeout { url: url2 });
-        });
-    }
-
     fn on_download_done(&mut self, url: String, path: Option<String>, success: bool) {
         // WebView2 reports its cancelled single-stream job as a failure right after
-        // the parallel download starts; ignore only that report. A real WebView2
-        // download failure (single stream or fallback) must mark the entry failed.
+        // the parallel download starts; ignore that report for HTTP(S) links.
         if !success && path.is_none() && (url.starts_with("http://") || url.starts_with("https://")) {
-            let was_cancelled = self
-                .dl_cancelled
-                .lock()
-                .map(|mut s| s.remove(&url))
-                .unwrap_or(false);
-            if was_cancelled {
-                return;
-            }
-        }
-        if let Ok(mut s) = self.dl_native_running.lock() {
-            s.remove(&url);
+            return;
         }
         self.finish_download(url, path, success);
     }
@@ -1809,7 +2247,17 @@ impl App {
             .iter()
             .map(|e| (e.title.to_lowercase(), e.url.to_lowercase()))
             .collect();
+        self.history_indexed = true;
         self.rebuild_top_sites();
+    }
+
+    /// Build the search index if nothing has consumed it yet. Called from the few
+    /// places that index the history directly (omnibox suggestions, history search,
+    /// page loads, title updates).
+    fn ensure_history_indexed(&mut self) {
+        if !self.history_indexed {
+            self.reindex_history();
+        }
     }
 
     fn sort_and_index_history(&mut self) {
@@ -1866,12 +2314,25 @@ impl App {
     }
 
     fn record_history_visit(&mut self, url: &str, title: &str, now: i64) {
+        self.ensure_history_indexed();
         let placeholder = title_placeholder_or(url);
-        if let Some(entry) = self.history.iter_mut().find(|e| e.url == url) {
-            entry.visit_count = entry.visit_count.saturating_add(1);
-            entry.last_visit = now;
-            if !title.trim().is_empty() && title != placeholder {
-                entry.title = title.to_string();
+        if let Some(i) = self.history.iter().position(|e| e.url == url) {
+            {
+                let entry = &mut self.history[i];
+                entry.visit_count = entry.visit_count.saturating_add(1);
+                entry.last_visit = now;
+                if !title.trim().is_empty() && title != placeholder {
+                    entry.title = title.to_string();
+                }
+            }
+            self.history_lower[i] = (self.history[i].title.to_lowercase(), self.history_lower[i].1.clone());
+            // History stays sorted newest first: move the visited entry to the front
+            // instead of sorting and re-indexing the whole list on every page load.
+            if i > 0 {
+                let entry = self.history.remove(i);
+                self.history.insert(0, entry);
+                let lower = self.history_lower.remove(i);
+                self.history_lower.insert(0, lower);
             }
         } else {
             let t = if title.trim().is_empty() || title == placeholder {
@@ -1879,18 +2340,34 @@ impl App {
             } else {
                 title.to_string()
             };
-            self.history.push(HistoryEntry {
-                url: url.to_string(),
-                title: t,
-                visit_count: 1,
-                last_visit: now,
-                source: "rave".to_string(),
-            });
+            self.history_lower.insert(0, (t.to_lowercase(), url.to_lowercase()));
+            self.history.insert(
+                0,
+                HistoryEntry {
+                    url: url.to_string(),
+                    title: t,
+                    visit_count: 1,
+                    last_visit: now,
+                    source: "rave".to_string(),
+                },
+            );
         }
-        self.sort_and_index_history();
+        // Cap the in-memory history so long browsing sessions don't grow the
+        // process heap or the history.json write size without bound. History is
+        // sorted newest-first, so dropping the tail drops the oldest entries.
+        if self.history.len() > MAX_HISTORY {
+            self.history.truncate(MAX_HISTORY);
+            self.history_lower.truncate(MAX_HISTORY);
+        }
+        // Defer the O(history) top-sites rebuild to a timer instead of paying it on
+        // every navigation, and drop the stale suggestion cache with it.
+        self.top_sites_dirty = true;
+        self.top_sites_due = std::time::Instant::now() + std::time::Duration::from_millis(600);
+        self.suggest_cache_in.clear();
     }
 
     fn handle_history_query(&mut self, q: &str, offset: usize, limit: usize, seq: u64) {
+        self.ensure_history_indexed();
         let tokens: Vec<String> = q
             .to_lowercase()
             .split_whitespace()
@@ -1942,6 +2419,7 @@ impl App {
         self.history.retain(|e| e.url != url);
         if self.history.len() != before {
             self.reindex_history();
+            self.suggest_cache_in.clear();
             let _ = store::save_history(&self.paths, &self.history);
             self.push_state();
             self.toast("History entry removed");
@@ -1958,6 +2436,7 @@ impl App {
             _ => {}
         }
         self.reindex_history();
+        self.suggest_cache_in.clear();
         let _ = store::save_history(&self.paths, &self.history);
         self.push_event(json!({"type": "history:cleared"}));
         self.toast("Browsing history cleared");
@@ -2130,6 +2609,7 @@ impl App {
         let cmd = v.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
         match cmd {
             "ui:ready" => {
+                self.bench_log(&format!("ui_ready_ms={}", util::ms_since_start()));
                 self.ui_ready = true;
                 self.last_maximized = self.window.is_maximized();
                 self.last_fullscreen = self.window.fullscreen().is_some();
@@ -2180,6 +2660,7 @@ impl App {
                 self.push_state();
             }
             "window:close" | "app:quit" => {
+                crate::util::dbg_log(&format!("chrome IPC triggered quit: {cmd}"));
                 self.shutdown();
                 self.should_exit = true;
             }
@@ -2204,7 +2685,14 @@ impl App {
                 };
                 let _ = self.window.drag_resize_window(dir);
             }
-            "window:fullscreen" => self.toggle_fullscreen(),
+            "window:fullscreen" => {
+                if self.window.fullscreen().is_some() {
+                    self.window.set_fullscreen(None);
+                } else {
+                    self.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                }
+                self.push_state();
+            }
             "tab:new" => {
                 let incognito = arg_bool(&v, "incognito").unwrap_or_else(|| {
                     self.tabs.get(self.active).map(|t| t.incognito).unwrap_or(false)
@@ -2213,7 +2701,7 @@ impl App {
             }
             "tab:close" => {
                 if let Some(id) = arg_u64(&v, "id") {
-                    self.close_tab(id);
+                    self.close_tab(id, false);
                 }
             }
             "tab:activate" => {
@@ -2244,14 +2732,60 @@ impl App {
                 }
             }
             "tab:next" | "tab:prev" => {
-                if self.tabs.len() > 1 {
-                    let delta: usize = if cmd == "tab:next" { 1 } else { self.tabs.len() - 1 };
-                    let next = (self.active + delta) % self.tabs.len();
+                let forward = cmd == "tab:next";
+                if let Some(next) = self.cycle_mru(forward) {
                     self.activate_tab_at(next);
+                }
+            }
+            "memory:sleep_tab" => {
+                if let Some(id) = arg_u64(&v, "id") {
+                    if let Some(idx) = self.tab_index(id) {
+                        if idx == self.active {
+                            self.toast("This tab is in the foreground");
+                            return;
+                        }
+                        self.force_sleep_tab(idx);
+                        self.apply_layout_state();
+                        self.push_state();
+                        platform::trim_working_set();
+                        self.toast("Tab put to sleep");
+                    }
+                }
+            }
+            "memory:sleep_all" => {
+                let mut count = 0usize;
+                for i in 0..self.tabs.len() {
+                    if i == self.active {
+                        continue;
+                    }
+                    if matches!(self.tabs[i].mode, TabMode::Web) && !self.tabs[i].sleeping {
+                        self.force_sleep_tab(i);
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    self.apply_layout_state();
+                    self.push_state();
+                    platform::trim_working_set();
+                    self.toast(format!("{} tabs put to sleep", count));
+                } else {
+                    self.toast("All background tabs are already asleep");
                 }
             }
             "nav:input" => self.navigate_input(arg_str(&v, "text")),
             "nav:go" => self.navigate_go(arg_str(&v, "url")),
+            "nav:go_bg" => {
+                // Middle-click: open in a background tab without stealing focus.
+                let raw = arg_str(&v, "url").trim().to_string();
+                if is_web_loadable(&raw) {
+                    let url = if self.strip_on() {
+                        url_utils::strip_tracking_params(&raw)
+                    } else {
+                        raw
+                    };
+                    self.open_web_tab(url, false, None, false);
+                }
+            }
             "nav:internal" => self.navigate_internal(arg_str(&v, "view")),
             "nav:back" => self.nav_back(),
             "nav:forward" => self.nav_forward(),
@@ -2269,7 +2803,28 @@ impl App {
             "omnibox:suggest" => {
                 let text = arg_str(&v, "text");
                 let seq = arg_u64(&v, "seq").unwrap_or(0);
-                let items = self.build_suggestions(text);
+                // While the user types, warm the likely destination in a hidden
+                // WebView so Enter can hand it to the tab mid-load.
+                {
+                    let engine = crate::model::resolve_engine(
+                        &self.state.settings.search_engine,
+                        &self.state.settings.custom_engines,
+                    );
+                    if let Some(ResolvedInput::Url(url)) =
+                        url_utils::resolve_input(&text, &engine, self.strip_on())
+                    {
+                        self.start_prefetch(&url);
+                    }
+                }
+                self.ensure_history_indexed();
+                let items = if self.suggest_cache_in == text {
+                    self.suggest_cache_out.clone()
+                } else {
+                    let items = self.build_suggestions(text);
+                    self.suggest_cache_in = text.to_string();
+                    self.suggest_cache_out = items.clone();
+                    items
+                };
                 self.push_event(json!({"type": "suggestions", "seq": seq, "items": items}));
             }
             "overlay" => {
@@ -2319,6 +2874,7 @@ impl App {
                     let _ = store::save_bookmarks(&self.paths, &self.bookmarks);
                     self.toast("Bookmark added");
                 }
+                self.suggest_cache_in.clear();
                 self.push_state();
             }
             "bookmark:add" => {
@@ -2753,6 +3309,22 @@ impl App {
                     f.favicon_service = b;
                 }
             }
+            "confirm_close" => {
+                if let Some(b) = as_bool {
+                    f.confirm_close = b;
+                    if !b {
+                        self.close_arm = None;
+                    }
+                }
+            }
+            "remember_zoom" => {
+                if let Some(b) = as_bool {
+                    f.remember_zoom = b;
+                    if !b {
+                        self.state.settings.zoom_sites.clear();
+                    }
+                }
+            }
             _ => return,
         }
         self.state.settings.flags.sanitize();
@@ -3086,7 +3658,66 @@ impl App {
                     self.start_store_install(&id, Some(tab_id));
                 }
             }
+            "video:fs" => {
+                // A page element (usually a video) entered/left fullscreen.
+                // Hide all chrome so only the video is visible, and restore on exit.
+                let on = v.get("on").and_then(|o| o.as_bool()).unwrap_or(false);
+                if on != self.video_fs {
+                    self.video_fs = on;
+                    self.apply_layout_state();
+                    self.push_state();
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// Change the active tab's zoom by `delta`, clamped to 0.25..=5.0, and apply it to the WebView.
+    fn zoom_active(&mut self, delta: f64) {
+        let cur = self.tabs.get(self.active).map(|t| t.zoom).unwrap_or(1.0);
+        self.zoom_active_to(cur + delta);
+    }
+
+    fn zoom_active_to(&mut self, target: f64) {
+        let zoom = target.clamp(0.25, 5.0);
+        let Some(idx) = self.tab_index(self.tabs.get(self.active).map(|t| t.id).unwrap_or(0)) else {
+            return;
+        };
+        if let Some(wv) = self.tabs[idx].webview.as_ref() {
+            let _ = wv.zoom(zoom);
+        }
+        if let Some(t) = self.tabs.get_mut(idx) {
+            if (t.zoom - zoom).abs() < f64::EPSILON {
+                return;
+            }
+            t.zoom = zoom;
+            // Remember this level for the site so it comes back next visit.
+            // (Compute the host while `t` is borrowed; touch `self` methods after.)
+            let host = if self.state.settings.flags.remember_zoom && matches!(t.mode, TabMode::Web) {
+                url_utils::host_of(&t.url)
+            } else {
+                String::new()
+            };
+            if !host.is_empty() {
+                let sites = &mut self.state.settings.zoom_sites;
+                if zoom == 1.0 {
+                    sites.remove(&host);
+                } else {
+                    sites.insert(host, zoom);
+                }
+                if sites.len() > 200 {
+                    // Drop the oldest-feeling entries deterministically (alphabetical).
+                    let mut keys: Vec<String> = sites.keys().cloned().collect();
+                    keys.sort();
+                    for k in keys.iter().take(sites.len() - 150) {
+                        sites.remove(k);
+                    }
+                }
+                self.zoom_dirty = true;
+                self.zoom_due = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            }
+            self.mark_session_dirty();
+            self.push_state();
         }
     }
 
@@ -3097,19 +3728,17 @@ impl App {
             "incognito_tab" => self.new_tab(true, true),
             "close_tab" => {
                 if let Some(id) = self.tabs.get(self.active).map(|t| t.id) {
-                    self.close_tab(id);
+                    self.close_tab(id, false);
                 }
             }
             "reopen_tab" => self.reopen_closed_tab(),
             "next_tab" => {
-                if self.tabs.len() > 1 {
-                    let next = (self.active + 1) % self.tabs.len();
+                if let Some(next) = self.cycle_mru(true) {
                     self.activate_tab_at(next);
                 }
             }
             "prev_tab" => {
-                if self.tabs.len() > 1 {
-                    let next = (self.active + self.tabs.len() - 1) % self.tabs.len();
+                if let Some(next) = self.cycle_mru(false) {
                     self.activate_tab_at(next);
                 }
             }
@@ -3125,13 +3754,85 @@ impl App {
                     wv.open_devtools();
                 }
             }
-            "fullscreen" => self.toggle_fullscreen(),
-            "exit_fullscreen" => {
+            "fullscreen" => {
                 if self.window.fullscreen().is_some() {
-                    self.toggle_fullscreen();
+                    self.window.set_fullscreen(None);
+                } else {
+                    self.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
                 }
+                self.push_state();
             }
             "home" => self.new_tab(false, true),
+            "zoom_in" => self.zoom_active(0.1),
+            "zoom_out" => self.zoom_active(-0.1),
+            "zoom_reset" => self.zoom_active_to(1.0),
+            "copy_url" => {
+                let url = self.tabs.get(self.active).map(|t| t.url.clone()).unwrap_or_default();
+                if !url.is_empty() {
+                    platform::set_clipboard_text(&url);
+                    self.push_event(json!({"type": "toast", "message": "Copied page URL"}));
+                }
+            }
+            "duplicate_tab" => {
+                let active_tab = self.tabs.get(self.active);
+                let url = active_tab.map(|t| t.url.clone()).unwrap_or_default();
+                let incognito = active_tab.map(|t| t.incognito).unwrap_or(false);
+                if is_http(&url) {
+                    self.open_web_tab(url, incognito, Some(self.active + 1), false);
+                }
+            }
+            "close_other_tabs" | "close_tabs_to_right" => {
+                let ids: Vec<u64> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, t)| {
+                        if action == "close_other_tabs" {
+                            i != self.active
+                        } else {
+                            i > self.active
+                        }
+                    })
+                    .map(|(_, t)| t.id)
+                    .collect();
+                let count = ids.len();
+                for id in ids {
+                    self.close_tab(id, true);
+                }
+                if count > 0 {
+                    self.push_event(json!({"type": "toast", "message": format!("Closed {} tabs", count)}));
+                }
+            }
+            "sleep_tab" | "sleep_all_tabs" => {
+                if action == "sleep_all_tabs" {
+                    let mut count = 0usize;
+                    for i in 0..self.tabs.len() {
+                        if i == self.active {
+                            continue;
+                        }
+                        if matches!(self.tabs[i].mode, TabMode::Web) && !self.tabs[i].sleeping {
+                            self.force_sleep_tab(i);
+                            count += 1;
+                        }
+                    }
+                    if count > 0 {
+                        self.apply_layout_state();
+                        self.push_state();
+                        platform::trim_working_set();
+                        self.toast(format!("{} tabs put to sleep", count));
+                    } else {
+                        self.toast("All background tabs are already asleep");
+                    }
+                } else if let Some(id) = self.tabs.get(self.active).map(|t| t.id) {
+                    if let Some(idx) = self.tab_index(id) {
+                        self.force_sleep_tab(idx);
+                        self.apply_layout_state();
+                        self.push_state();
+                        platform::trim_working_set();
+                        self.toast("Tab put to sleep");
+                    }
+                }
+            }
             "toggle_bookmarks_bar" => {
                 self.state.settings.bookmark_bar_visible = !self.state.settings.bookmark_bar_visible;
                 let _ = store::save_state(&self.paths, &self.state);
@@ -3229,7 +3930,7 @@ impl App {
         self.state.last_import_error = None;
 
         let ImportBundle {
-            report: mut report,
+            mut report,
             bookmarks,
             history,
             credentials,
@@ -3283,6 +3984,10 @@ impl App {
                 }
             }
             self.sort_and_index_history();
+            if self.history.len() > MAX_HISTORY {
+                self.history.truncate(MAX_HISTORY);
+                self.history_lower.truncate(MAX_HISTORY);
+            }
         }
         let _ = store::save_history(&self.paths, &self.history);
 
@@ -3413,13 +4118,24 @@ impl App {
             if i == self.active {
                 active = tabs.len();
             }
-            tabs.push(SessionTab { url, title: t.title.clone() });
+            tabs.push(SessionTab { url, title: t.title.clone(), zoom: t.zoom });
         }
         let session = SessionFile { tabs, active };
-        let _ = store::save_session(&self.paths, &session);
+        // Serialize here and skip the disk write when nothing changed: session.json is
+        // saved on every navigation and title event.
+        let Ok(bytes) = serde_json::to_vec(&session) else {
+            return;
+        };
+        if bytes == self.last_session {
+            return;
+        }
+        if store::atomic_write(&self.paths.session_file(), &bytes).is_ok() {
+            self.last_session = bytes;
+        }
     }
 
     pub fn show_window(&self) {
+        self.bench_log(&format!("window_shown_ms={}", util::ms_since_start()));
         self.window.set_visible(true);
         self.window.set_focus();
         if let Some(wv) = self.active_webview() {
@@ -3430,9 +4146,11 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        // Flush every debounce immediately on exit.
         self.save_session();
         let _ = store::save_state(&self.paths, &self.state);
         let _ = store::save_bookmarks(&self.paths, &self.bookmarks);
+        self.history_dirty = false;
         let _ = store::save_history(&self.paths, &self.history);
     }
 
@@ -3460,10 +4178,25 @@ impl App {
         if !self.ui_ready {
             return;
         }
+        // Lazy history indexing: guarantee the top-sites grid on the new tab page is
+        // built exactly when that page is on screen, whatever path got us here.
+        let newtab_visible = matches!(
+            self.tabs.get(self.active),
+            Some(t) if matches!(&t.mode, TabMode::Internal(v) if v == "newtab")
+        );
+        if newtab_visible && !self.history_indexed {
+            self.ensure_history_indexed();
+        }
         let state = self.build_ui_state();
         let Ok(json) = serde_json::to_string(&state) else {
             return;
         };
+        // Page events (start, title, finish) push the same state several times; send it
+        // to the UI only when something really changed.
+        if json.as_bytes() == self.last_state_json.as_slice() {
+            return;
+        }
+        self.last_state_json = json.as_bytes().to_vec();
         let js = format!(
             "(function(){{ try {{ if (window.rave) window.rave.onState({json}); }} catch (e) {{}} return 0; }})();"
         );
@@ -3494,6 +4227,8 @@ impl App {
                     letter: "R".to_string(),
                     hue: 262,
                     sleeping: false,
+                    zoom: 1.0,
+                    blocked: 0,
                 },
                 TabMode::Web => TabUi {
                     id: t.id,
@@ -3508,6 +4243,8 @@ impl App {
                     letter: util::letter_for(&t.title, &t.url),
                     hue: util::hue_for(&t.url),
                     sleeping: t.sleeping,
+                    zoom: t.zoom,
+                    blocked: t.blocked.load(Ordering::Relaxed),
                 },
             })
             .collect();
@@ -3563,6 +4300,9 @@ impl App {
             adblock_site_on,
             adblock_off_sites,
             update_available: self.update_available.clone(),
+            active_blocked: active_tab
+                .map(|t| if matches!(t.mode, TabMode::Web) { t.blocked.load(Ordering::Relaxed) } else { 0 })
+                .unwrap_or(0),
         }
     }
 
@@ -3584,49 +4324,71 @@ impl App {
             UserEvent::ExternalUrl(url) => {
                 platform::open_url_external(&url);
             }
-            UserEvent::DownloadStarted { tab_id, url, filename, path } => {
-                self.on_download_started(tab_id, url, filename, path)
+            UserEvent::DownloadStarted { url, filename, path } => {
+                self.on_download_started(url, filename, path)
             }
             UserEvent::DownloadDone { url, path, success } => {
                 self.on_download_done(url, path, success)
             }
-            UserEvent::ParallelDone { tab_id, url, path, success } => {
-                if success {
-                    self.finish_download(url, path, true)
-                } else {
-                    self.download_fallback(tab_id, url)
-                }
-            }
-            UserEvent::DownloadFallbackTimeout { url } => {
-                let missed = self
-                    .dl_native_ok
-                    .lock()
-                    .map(|mut s| s.remove(&url))
-                    .unwrap_or(false);
-                if missed {
-                    self.finish_download(url, None, false);
-                }
+            UserEvent::ParallelDone { url, path, success } => {
+                self.finish_download(url, path, success)
             }
             UserEvent::ImportFinished(result) => self.finish_import(result),
             UserEvent::ExtensionInstalled { id, name, tab_id, ok, error } => {
                 self.on_extension_installed(id, name, tab_id, ok, error)
             }
             UserEvent::UpdateChecked { result, manual } => self.on_update_checked(result, manual),
-            UserEvent::Relayout => {
-                if self.fs_remaximize && self.window.fullscreen().is_none() {
-                    self.fs_remaximize = false;
-                    if self.window.is_maximized() {
-                        platform::remaximize(self.win_hwnd);
+            UserEvent::CosmeticReady { tab_id, url, script } => {
+                let Some(script) = script else {
+                    return;
+                };
+                let Some(idx) = self.tab_index(tab_id) else {
+                    return;
+                };
+                // Apply only when the tab still shows the page the script was built for.
+                let tab = &self.tabs[idx];
+                if tab.url == url {
+                    if let Some(wv) = &tab.webview {
+                        let _ = wv.evaluate_script(&script);
                     }
                 }
-                self.relayout();
-                self.push_state();
             }
         }
     }
 }
 
 // -------------------------------------------------------------------- free helpers
+
+/// Append a timing line to <root>/bench.log when RAVE_BENCH is set. Used by the
+/// benchmark scripts; it does nothing in normal use.
+fn bench_log_root(root: &Path, msg: &str) {
+    if std::env::var_os("RAVE_BENCH").is_none() {
+        return;
+    }
+    use std::io::Write;
+    use std::sync::Mutex;
+    // Open bench.log once per process and keep the handle: the startup path logs
+    // ~10 timing lines, and a fresh create/append/close per line used to add disk
+    // I/O right in front of the UI-ready measurement.
+    static BENCH_LOG: Mutex<Option<(PathBuf, std::fs::File)>> = Mutex::new(None);
+    let mut guard = BENCH_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_root, f)) = guard.as_mut() {
+        if cached_root == root {
+            let _ = writeln!(f, "{msg}");
+            let _ = f.flush();
+            return;
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("bench.log"))
+    {
+        let _ = writeln!(f, "{msg}");
+        let _ = f.flush();
+        *guard = Some((root.to_path_buf(), f));
+    }
+}
 
 fn full_rect(w: f64, h: f64) -> Rect {
     Rect {
@@ -3652,6 +4414,28 @@ fn title_placeholder_or(url: &str) -> String {
 
 fn title_for_url(url: &str) -> String {
     title_placeholder_or(url)
+}
+
+/// Host part of a Referer header, without parsing the URL or allocating.
+fn referer_host(referer: &str) -> &str {
+    let Some((_, rest)) = referer.split_once("://") else {
+        return "";
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let mut host = &rest[..end];
+    if let Some((_, after)) = host.rsplit_once('@') {
+        host = after;
+    }
+    if host.starts_with('[') {
+        return match host.find(']') {
+            Some(i) => &host[..=i],
+            None => host,
+        };
+    }
+    match host.rfind(':') {
+        Some(i) if host[i + 1..].bytes().all(|b| b.is_ascii_digit()) => &host[..i],
+        _ => host,
+    }
 }
 
 fn is_http(url: &str) -> bool {

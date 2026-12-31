@@ -20,6 +20,9 @@ pub struct Settings {
     pub migration_banner_dismissed: bool,
     /// "system" | "light" | "dark"
     pub theme: String,
+    /// Per-site zoom levels (host -> zoom), remembered when the remember_zoom flag is on.
+    #[serde(default)]
+    pub zoom_sites: std::collections::HashMap<String, f64>,
 }
 
 impl Default for Settings {
@@ -37,6 +40,7 @@ impl Default for Settings {
             memory_saver: true,
             migration_banner_dismissed: false,
             theme: "system".to_string(),
+            zoom_sites: std::collections::HashMap::new(),
         }
     }
 }
@@ -72,6 +76,10 @@ pub struct Flags {
     pub memory_saver_minutes: u32,
     /// Load real site icons from the DuckDuckGo icon service.
     pub favicon_service: bool,
+    /// Ask for a second confirmation (press close again) before a web tab closes.
+    pub confirm_close: bool,
+    /// Remember the zoom level set per website and restore it next time.
+    pub remember_zoom: bool,
 }
 
 impl Default for Flags {
@@ -82,6 +90,8 @@ impl Default for Flags {
             smooth_animations: true,
             memory_saver_minutes: 1,
             favicon_service: true,
+            confirm_close: false,
+            remember_zoom: true,
         }
     }
 }
@@ -319,6 +329,13 @@ pub struct SessionTab {
     pub url: String,
     #[serde(default)]
     pub title: String,
+    /// Per-tab zoom level (1.0 = 100%). Persisted so restored tabs keep their zoom.
+    #[serde(default = "default_zoom")]
+    pub zoom: f64,
+}
+
+fn default_zoom() -> f64 {
+    1.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -332,6 +349,10 @@ pub struct ClosedTab {
     pub url: String,
     pub title: String,
     pub closed_at: i64,
+    /// Tab-bar position the tab had when it was closed; reopen restores it there
+    /// when that position still exists. Missing in older state files.
+    #[serde(default)]
+    pub pos: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -349,6 +370,12 @@ pub struct TabUi {
     pub hue: u32,
     #[serde(default)]
     pub sleeping: bool,
+    /// Current page zoom (1.0 = 100%); shown as a badge on the tab when != 1.
+    #[serde(default)]
+    pub zoom: f64,
+    /// Requests the ad blocker rejected for this tab so far this page load.
+    #[serde(default)]
+    pub blocked: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -414,6 +441,9 @@ pub struct UiState {
     pub adblock_off_sites: Vec<String>,
     /// A newer Rave version announced by the update feed, if any.
     pub update_available: Option<crate::update::UpdateInfo>,
+    /// Requests the ad blocker has blocked on the active page this load.
+    #[serde(default)]
+    pub active_blocked: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]

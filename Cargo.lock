@@ -1832,7 +1832,7 @@ dependencies = [
 
 [[package]]
 name = "rave"
-version = "0.2.1"
+version = "0.3.0-turbo"
 dependencies = [
  "adblock",
  "aes-gcm",

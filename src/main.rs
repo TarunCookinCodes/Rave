@@ -19,7 +19,7 @@ use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, WindowEvent};
 use tao::event::StartCause;
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tao::platform::windows::WindowBuilderExtWindows;
 use tao::window::{Window, WindowBuilder};
 
@@ -108,7 +108,34 @@ fn center_on_primary(window: &Window, event_loop: &EventLoop<UserEvent>) {
 }
 
 fn main() {
+    util::mark_process_start();
+    platform::set_high_priority();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Engine swap: RAVE_ENGINE_DIR points at ANY folder containing a full
+    // Chromium/WebView2 engine (msedgewebview2.exe). When set, Rave loads that
+    // engine instead of the system Evergreen runtime - this is how you replace
+    // Chromium with a newer/faster build without recompiling.
+    if let Ok(dir) = std::env::var("RAVE_ENGINE_DIR") {
+        let p = std::path::PathBuf::from(&dir);
+        if p.join("msedgewebview2.exe").is_file() {
+            std::env::set_var("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", &dir);
+        } else {
+            eprintln!("RAVE_ENGINE_DIR ignored: no msedgewebview2.exe in {dir}");
+        }
+    }
+    // Also support an engine folder next to the Rave executable.
+    if std::env::var_os("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER").is_none() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(engine) = exe.parent().map(|d| d.join("engine")) {
+                if engine.join("msedgewebview2.exe").is_file() {
+                    std::env::set_var(
+                        "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
+                        engine.to_string_lossy().as_ref(),
+                    );
+                }
+            }
+        }
+    }
 
     if args.iter().any(|a| a == "--help" || a == "-h" || a == "/?") {
         print_help();
@@ -128,27 +155,47 @@ fn main() {
     // Only one Rave window at a time; a second launch brings the first to the front.
     let _instance_guard = match platform::acquire_single_instance() {
         Some(handle) => handle,
-        None => return,
+        None => {
+            util::dbg_log("exit: second instance detected (single-instance mutex held)");
+            return;
+        }
     };
+    util::dbg_log("single-instance acquired; starting browser");
 
     if let Err(e) = run_browser(&args) {
+        util::dbg_log(&format!("run_browser FAILED: {e}"));
         platform::message_box_error(&format!("{WINDOW_TITLE} couldn't start"), &e);
         std::process::exit(1);
     }
+    util::dbg_log("run_browser returned normally (event loop ended)");
 }
 
 fn run_browser(args: &[String]) -> Result<(), String> {
     let paths = store::AppPaths::discover();
     paths.ensure()?;
 
-    let state = store::load_state(&paths);
-    let bookmarks = store::load_bookmarks(&paths);
-    let history = store::load_history(&paths);
-    let (credentials, vault_error) = match store::load_vault(&paths) {
+    // Load every profile file at once on scoped worker threads: they are
+    // independent, and the encrypted vault plus a large history can each take
+    // tens of milliseconds. Doing them sequentially used to sit in front of the
+    // whole startup; in parallel the slowest file sets the floor.
+    let (state, bookmarks, history, session, vault_result) = std::thread::scope(|s| {
+        let h1 = s.spawn(|| store::load_state(&paths));
+        let h2 = s.spawn(|| store::load_bookmarks(&paths));
+        let h3 = s.spawn(|| store::load_history(&paths));
+        let h4 = s.spawn(|| store::load_session(&paths));
+        let h5 = s.spawn(|| store::load_vault(&paths));
+        (
+            h1.join().expect("state load panicked"),
+            h2.join().expect("bookmark load panicked"),
+            h3.join().expect("history load panicked"),
+            h4.join().expect("session load panicked"),
+            h5.join().expect("vault load panicked"),
+        )
+    });
+    let (credentials, vault_error) = match vault_result {
         Ok(v) => (v, None),
         Err(e) => (Vec::new(), Some(e)),
     };
-    let session = store::load_session(&paths);
     let initial_input = startup_input(args);
     let auto_import = !state.imported_once;
 
@@ -185,20 +232,20 @@ fn run_browser(args: &[String]) -> Result<(), String> {
     if auto_import {
         app.spawn_import();
     }
-    app.show_window();
 
+    util::dbg_log("entering event_loop.run");
     event_loop.run(move |event, _elwt, control_flow| {
-        // Wake every 20 seconds so Memory Saver can put idle tabs to sleep.
-        *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(20));
+        // Sleep until the next Memory Saver tick or a pending save.
+        *control_flow = ControlFlow::WaitUntil(Instant::now() + app.time_until_next_wake());
         match event {
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
-                app.memory_saver_tick();
-                app.update_tick();
+                app.on_timer();
             }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                util::dbg_log("EXIT PATH: CloseRequested");
                 app.shutdown();
                 *control_flow = ControlFlow::Exit;
             }
@@ -211,13 +258,16 @@ fn run_browser(args: &[String]) -> Result<(), String> {
             Event::UserEvent(ev) => {
                 app.handle_event(ev);
                 if app.should_exit {
+                    util::dbg_log("EXIT PATH: should_exit (chrome IPC quit/close)");
                     *control_flow = ControlFlow::Exit;
                 }
             }
             Event::LoopDestroyed => {
+                util::dbg_log("EXIT PATH: LoopDestroyed");
                 app.shutdown();
             }
             _ => {}
         }
     });
+    util::dbg_log("event_loop.run returned");
 }

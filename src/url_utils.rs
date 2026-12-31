@@ -208,11 +208,45 @@ pub fn origin_of(raw: &str) -> Option<String> {
     Some(u.origin().ascii_serialization())
 }
 
+/// Host name without a leading `www.`, e.g. `news.example.com`.
+/// Fast path for plain ASCII http(s) URLs avoids a full URL parse; this runs once per
+/// history entry on every page load (top sites rebuild) and on overlay/UI updates.
 pub fn host_of(raw: &str) -> String {
+    if let Some(h) = host_of_fast(raw) {
+        return h;
+    }
     Url::parse(raw)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.strip_prefix("www.").unwrap_or(h).to_string()))
         .unwrap_or_default()
+}
+
+fn host_of_fast(raw: &str) -> Option<String> {
+    let rest = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..end];
+    if host.is_empty() {
+        return None;
+    }
+    // Userinfo, IPv6 literals and non-ASCII hosts go through the full URL parser.
+    if host.contains('@') || host.starts_with('[') || !host.is_ascii() {
+        return None;
+    }
+    let host = match host.rfind(':') {
+        Some(i) if host[i + 1..].bytes().all(|b| b.is_ascii_digit()) => &host[..i],
+        _ => host,
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let lower = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        host.to_ascii_lowercase()
+    } else {
+        host.to_string()
+    };
+    Some(lower.strip_prefix("www.").unwrap_or(&lower).to_string())
 }
 
 pub fn is_web_url(raw: &str) -> bool {
@@ -276,5 +310,69 @@ mod tests {
             Some("http://localhost:3000")
         );
         assert_eq!(origin_of("rave://settings"), None);
+    }
+}
+
+#[cfg(test)]
+mod host_bench {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn host_of_matches_url_parser() {
+        let samples = [
+            "https://www.news-site.com/world/article-12345?utm_source=x",
+            "http://Example.COM:8080/Path?q=1#frag",
+            "https://sub.domain.co.uk/",
+            "https://user:pw@site.com/x",
+            "http://[::1]:3000/x",
+            "https://b\u{00fc}cher.example/x",
+            "HTTPS://UPPER.example/Path",
+            "https://example.com.",
+            "rave://settings",
+            "http://localhost:3000",
+            "https://x.io",
+            "",
+        ];
+        for s in samples {
+            let full = Url::parse(s)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.strip_prefix("www.").unwrap_or(h).to_string()))
+                .unwrap_or_default();
+            assert_eq!(host_of(s), full, "mismatch for {s}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_host_of() {
+        let urls: Vec<String> = (0..2000)
+            .map(|i| format!("https://www.site{}.example.com/some/path/page-{}?x={}", i % 300, i, i))
+            .collect();
+        let mut acc = 0usize;
+        let t = Instant::now();
+        for _ in 0..20 {
+            for u in &urls {
+                acc += host_of(u).len();
+            }
+        }
+        let fast = t.elapsed();
+        let t = Instant::now();
+        for _ in 0..20 {
+            for u in &urls {
+                acc += Url::parse(u)
+                    .ok()
+                    .and_then(|x| x.host_str().map(|h| h.strip_prefix("www.").unwrap_or(h).to_string()))
+                    .unwrap_or_default()
+                    .len();
+            }
+        }
+        let full = t.elapsed();
+        println!(
+            "RESULT host_of: fast {:.0} ns/url, Url::parse {:.0} ns/url, acc={}",
+            fast.as_nanos() as f64 / 40000.0,
+            full.as_nanos() as f64 / 40000.0,
+            acc
+        );
     }
 }

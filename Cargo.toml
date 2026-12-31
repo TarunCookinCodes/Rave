@@ -1,6 +1,6 @@
 [package]
 name = "rave"
-version = "0.2.1"
+version = "0.3.0-turbo"
 edition = "2021"
 description = "Rave — a fast, privacy-first desktop browser shell in Rust, powered by Chromium (WebView2)."
 license = "MIT"
@@ -29,7 +29,7 @@ wry = { path = "vendor/wry" }
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true

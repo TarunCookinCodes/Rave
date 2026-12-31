@@ -1,4 +1,4 @@
-<p align="center">
+﻿<p align="center">
   <img src="vender/rave-logo.png" width="104" alt="Rave logo">
 </p>
 
@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases"><img src="https://img.shields.io/badge/version-0.2.1-e11d2e?style=for-the-badge" alt="Version 0.2.1"></a>
+  <a href="../../releases"><img src="https://img.shields.io/badge/version-0.3.0-turbo-e11d2e?style=for-the-badge" alt="Version 0.3.0-turbo"></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT-2ea44f?style=for-the-badge" alt="License: MIT"></a>
   <a href="#download"><img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Platform: Windows 10 and 11"></a>
 </p>
@@ -120,7 +120,7 @@ From the menu or the setup wizard, Rave copies:
 Rave runs on **Windows 10 and Windows 11 (x64)**. It needs the **Microsoft Edge WebView2
 Runtime**, which is already installed on Windows 10 and 11.
 
-1. Download `Rave-0.2.1-windows-x64.zip` from [Releases](https://github.com/TarunCookinCodes/Rave/releases) or from the
+1. Download `Rave-0.3.0-turbo-windows-x64.zip` from [Releases](https://github.com/TarunCookinCodes/Rave/releases) or from the
    [`dist/`](dist/) folder.
 2. Unzip it. Keep `Rave.exe` and `WebView2Loader.dll` in the same folder.
 3. Run `Rave.exe`. The exe is packed with UPX, so it is about 1.9 MB on disk.
@@ -263,7 +263,7 @@ download.
 src/         Rust source: window, tabs, IPC, storage, ad blocking, Brave import, updates
 ui/          Browser UI and pages: HTML, CSS, JS (inlined into the exe at build time)
 vendor/      Patched wry, WebView2Loader.dll, logos, app icon
-dist/        Ready build: Rave.exe, WebView2Loader.dll, Rave-0.2.1-windows-x64.zip
+dist/        Ready build: Rave.exe, WebView2Loader.dll, Rave-0.3.0-turbo-windows-x64.zip
 build.rs     Copies WebView2Loader.dll and embeds the app icon
 ```
 
@@ -293,3 +293,4 @@ MIT. See `Cargo.toml` for the license field.
 Rave is an independent project. It is not affiliated with, endorsed by, or derived from
 Brave Software. Brave is a trademark of Brave Software, Inc. Microsoft Edge and WebView2 are
 trademarks of Microsoft Corporation.
+

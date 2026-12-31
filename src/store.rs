@@ -143,18 +143,6 @@ pub fn load_state(paths: &AppPaths) -> PersistentState {
         state.defaults_migrated = true;
         let _ = save_state(paths, &state);
     }
-    // A download that is still marked in progress from a previous run was cut short
-    // when Rave closed, so show it as failed instead of stuck on "Downloading".
-    let mut stale_download = false;
-    for d in state.downloads.iter_mut() {
-        if d.status == "in_progress" {
-            d.status = "failed".to_string();
-            stale_download = true;
-        }
-    }
-    if stale_download {
-        let _ = save_state(paths, &state);
-    }
     // Sanitize any unknown search engine id, invalid custom engines and flags.
     state.settings.sanitize();
     if state.next_download_id == 0 {

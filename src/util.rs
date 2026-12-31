@@ -1,4 +1,34 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+
+/// Call once at the top of main so benchmarks can report milliseconds since launch.
+pub fn mark_process_start() {
+    let _ = PROCESS_START.set(Instant::now());
+}
+
+pub fn ms_since_start() -> u128 {
+    PROCESS_START.get().map(|t| t.elapsed().as_millis()).unwrap_or(0)
+}
+
+/// Append a timestamped line to %TEMP%\rave_debug.log for diagnosing
+/// unexpected exits. Best-effort; never panics, never blocks startup.
+pub fn dbg_log(msg: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("rave_debug.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{now}] pid={} +{}ms {msg}", std::process::id(), ms_since_start());
+    }
+}
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
