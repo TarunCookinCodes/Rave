@@ -1,6 +1,6 @@
 [package]
 name = "rave"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "Rave — a fast, privacy-first desktop browser shell in Rust, powered by Chromium (WebView2)."
 license = "MIT"
