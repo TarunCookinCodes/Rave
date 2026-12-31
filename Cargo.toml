@@ -1,6 +1,6 @@
 [package]
 name = "rave"
-version = "0.3.0-turbo"
+version = "0.3.1"
 edition = "2021"
 description = "Rave — a fast, privacy-first desktop browser shell in Rust, powered by Chromium (WebView2)."
 license = "MIT"
@@ -9,6 +9,10 @@ build = "build.rs"
 [[bin]]
 name = "rave"
 path = "src/main.rs"
+
+[[bin]]
+name = "RaveSetup"
+path = "src/setup_wizard.rs"
 
 [dependencies]
 wry = { version = "0.58.2", default-features = false, features = ["devtools"] }
