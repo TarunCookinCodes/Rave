@@ -286,6 +286,8 @@ build.rs     Copies WebView2Loader.dll and embeds the app icon
 - Update checks need a feed URL.
 - Cookies can only be imported while Brave is fully closed.
 
+##  Build By STYK.DEV
+
 ## License
 
 MIT. See `Cargo.toml` for the license field.
